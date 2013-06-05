@@ -18,7 +18,6 @@ package org.alljoyn.bus;
 
 import org.alljoyn.bus.annotation.BusProperty;
 import org.alljoyn.bus.annotation.BusSignalHandler;
-import org.alljoyn.bus.ifaces.AllJoynProxyObj;
 
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
@@ -58,26 +57,21 @@ public class ProxyBusObject {
 
     private Method busConnectionLost;
 
-    private String busAddress;
-
-    private ProxyBusObjectListener listener;
-
-    private String nameOwner;
-
     /**
      * Construct a ProxyBusObject.
      *
      * @param busAttachment  The connection the remote object is on.
      * @param busName        Well-known or unique bus name of remote object.
      * @param objPath        Object path of remote object.
+     * @param sessionId      The session ID corresponding to the connection to the object.
      * @param busInterfaces  A list of BusInterfaces that this proxy should respond to.
      */
-    protected ProxyBusObject(BusAttachment busAttachment, String busName, String objPath,
+    protected ProxyBusObject(BusAttachment busAttachment, String busName, String objPath, int sessionId,
                              Class[] busInterfaces) {
         this.bus = busAttachment;
         this.busName = busName;
         this.objPath = objPath;
-        create(busAttachment, busName, objPath);
+        create(busAttachment, busName, objPath, sessionId);
         replyTimeoutMsecs = 25000;
         proxy = Proxy.newProxyInstance(busInterfaces[0].getClassLoader(), busInterfaces, new Handler());
         try {
@@ -90,7 +84,7 @@ public class ProxyBusObject {
     }
 
     /** Allocate native resources. */
-    private native void create(BusAttachment busAttachment, String busName, String objPath);
+    private native void create(BusAttachment busAttachment, String busName, String objPath, int sessionId);
 
     /** Release native resources. */
     private synchronized native void destroy();
@@ -272,9 +266,41 @@ public class ProxyBusObject {
         }
     }
 
-    /** Release native resources. */
-    protected void finalize() {
+    /**
+     * Release resources immediately.
+     * 
+     * Normally, when all references are removed to a given object, the Java
+     * garbage collector notices the fact that the object is no longer required
+     * and will destory it.  This can happen at the garbage collector's leisure
+     * an so any resources held by the object will not be released until "some
+     * time later" after the object is no longer needed.
+     *
+     * Often, in test programs, we cycle through many BusAttachments in a very
+     * short time, and if we rely on the garbage collector to clean up, we can
+     * fairly quickly run out of scarce underlying resources -- especially file
+     * descriptors.
+     *
+     * We provide an explicity release() method to allow test programs to release
+     * the underlying resources immediately.  The garbage collector will still
+     * call finalize, but the resrouces held by the underlying C++ objects will
+     * go away immediately.
+     *
+     * It is a programming error to call another method on the ProxyBusObject
+     * after the release() method has been called.
+     */
+    public void release() {
         destroy();
+    }
+
+    /**
+     * Release native resources.
+     */
+    protected void finalize() throws Throwable {
+        try {
+            destroy();
+        } finally {
+            super.finalize();
+        }
     }
 
     /**
@@ -301,7 +327,7 @@ public class ProxyBusObject {
      * @param intf one of the interfaces supplied when the proxy bus object was
      *             created
      * @return the proxy implementing the interface
-     * @see BusAttachment#getProxyBusObject(String, String, Class[])
+     * @see BusAttachment#getProxyBusObject(String, String, int, Class[])
      */
     public <T> T getInterface(Class<T> intf) {
         @SuppressWarnings(value = "unchecked")
@@ -331,269 +357,6 @@ public class ProxyBusObject {
      */
     public void setAutoStart(boolean autoStart) {
         this.flags = autoStart ? this.flags | AUTO_START : this.flags & ~AUTO_START;
-    }
-
-    private void nameOwnerChanged(String name, String oldOwner, String newOwner) {
-        if (name.equals(getBusName())) {
-            synchronized (this) {
-                nameOwner = newOwner;
-                notify();
-            }
-        }
-    }
-
-    private void busConnectionLost(String busAddress) {
-        if ((this.busAddress != null) && this.busAddress.equals(busAddress)) {
-            final ProxyBusObjectListener l = listener;
-            if (l != null) {
-                final String ba = busAddress;
-                bus.execute(new Runnable() {
-                        public void run() {
-                            l.disconnected(ba);
-                        }
-                    });
-            }
-        }
-    }
-
-    /**
-     * Connects the local daemon to a remote AllJoyn address and causes the
-     * current thread to wait until an owner of this object's bus name appears.
-     * This is equivalent to {@link #connect(String, long,
-     * ProxyBusObjectListener listener) connect(busAddress, 0, null)}.
-     *
-     * @param busAddress remote bus address to connect to
-     *                (e.g. {@code bluetooth:addr=00.11.22.33.44.55}, or
-     *                {@code tcp:addr=1.2.3.4,port=1234})
-     * @return a status code indicating success or failure. {@code
-     *         Status.CANCELLED} if the request is cancelled via {@code
-     *         cancelConnect()}.
-     * @see #connect(String, long)
-     * @see #cancelConnect()
-     * @see #disconnect()
-     * @see #getBusName()
-     */
-    public Status connect(String busAddress) {
-        return connect(busAddress, 0, null);
-    }
-
-    /**
-     * Connects the local daemon to a remote AllJoyn address and causes the
-     * current thread to wait until an owner of this object's bus name appears,
-     * or a certain amount of time has elapsed.  This is equivalent to {@link
-     * #connect(String, long, ProxyBusObjectListener) connect(busAddress,
-     * timeout, null)}.
-     *
-     * @param busAddress remote bus address to connect to
-     *                (e.g. {@code bluetooth:addr=00.11.22.33.44.55}, or
-     *                {@code tcp:addr=1.2.3.4,port=1234})
-     * @param timeout how many milliseconds to wait for an owner to be found.
-     *                If {@code timeout} is zero, then this thread waits
-     *                forever.
-     * @return a status code indicating success or failure. {@code
-     *         Status.CANCELLED} if the request is cancelled via {@code
-     *         cancelConnect()}.
-     * @see #connect(String, long)
-     * @see #cancelConnect()
-     * @see #disconnect()
-     * @see #getBusName()
-     */
-    public Status connect(String busAddress, long timeout) {
-        return connect(busAddress, timeout, null);
-    }
-
-    /**
-     * Connects the local daemon to a remote AllJoyn address and causes the
-     * current thread to wait until an owner of this object's bus name appears.
-     * This is equivalent to {@link #connect(String, long,
-     * ProxyBusObjectListener) connect(busAddress, 0, listener)}.
-     *
-     * @param busAddress remote bus address to connect to
-     *                (e.g. {@code bluetooth:addr=00.11.22.33.44.55}, or
-     *                {@code tcp:addr=1.2.3.4,port=1234})
-     * @param listener a listener to be notified of an unexpected disconnection
-     * @return a status code indicating success or failure. {@code
-     *         Status.CANCELLED} if the request is cancelled via {@code
-     *         cancelConnect()}.
-     * @see #connect(String, long)
-     * @see #cancelConnect()
-     * @see #disconnect()
-     * @see #getBusName()
-     */
-    public Status connect(String busAddress, ProxyBusObjectListener listener) {
-        return connect(busAddress, 0, listener);
-    }
-
-    /**
-     * Connects the local daemon to a remote AllJoyn address and causes the current
-     * thread to wait until an owner of this object's bus name appears, or a
-     * certain amount of time has elapsed.
-     * <p>
-     * Note that this method returning success does not guarantee that the
-     * remote object exists or that it will continue to exist until {@code
-     * disconnect()} is called. 
-     * <p>
-     * This method does the following:
-     * <pre>
-     * Method busConnectionLost = myObj.getClass().getMethod("busConnectionLost", String.class);
-     * busAttachment.registerSignalHandler("org.alljoyn.Bus", "BusConnectionLost", myObj, busConnectionLost);
-     *
-     * busAttachment.getAllJoynProxyObj().Connect(busAddress);
-     *
-     * if (!busAttachment.getDBusProxyObj().NameHasOwner(getBusName())) {
-     * 
-     *     Method nameOwnerChanged = myObj.getClass().getMethod("nameOwnerChanged", String.class, String.class, String.class);
-     *     busAttachment.registerSignalHandler("org.freedesktop.DBus", "NameOwnerChanged", myObj, nameOwnerChanged);
-     *
-     *     while (newOwner == null) {
-     *         myObj.wait();
-     *     }
-     * }
-     *
-     * ...
-     *
-     * public void nameOwnerChanged(String name, String oldOwner, String newOwner) {
-     *     if (name.equals(getBusName())) {
-     *         notify();
-     *     }
-     * }</pre>
-     *
-     * @param busAddress remote bus address to connect to
-     *                (e.g. {@code bluetooth:addr=00.11.22.33.44.55}, or
-     *                {@code tcp:addr=1.2.3.4,port=1234})
-     * @param timeout how many milliseconds to wait for an owner to be found.
-     *                If {@code timeout} is zero, then this thread waits
-     *                forever.
-     * @param listener a listener to be notified of an unexpected disconnection
-     * @return a status code indicating success or failure. {@code
-     *         Status.CANCELLED} if the request is cancelled via {@code
-     *         cancelConnect()}.  {@code Status.TIMEOUT} if the name owner is
-     *         not found before the timeout is reached.
-     * @see #cancelConnect()
-     * @see #disconnect()
-     * @see #getBusName()
-     */
-    public Status connect(String busAddress, long timeout, ProxyBusObjectListener listener) {
-        Method nameOwnerChanged = null;
-        try {
-            nameOwnerChanged = 
-                getClass().getDeclaredMethod("nameOwnerChanged", String.class, String.class,
-                                             String.class);
-            nameOwnerChanged.setAccessible(true);
-        } catch (NoSuchMethodException ex) {
-            /* This will not happen */
-        }
-        /* 
-         * Wrap everything up here in a try {} finally {} to ensure resources
-         * get cleaned up correctly. 
-         */
-        Status status = Status.OK;
-        AllJoynProxyObj.ConnectResult connectResult = AllJoynProxyObj.ConnectResult.Invalid;
-        try {
-            /* Part 1: connect to the remote bus */
-            if (this.busAddress != null) {
-                status = Status.BUS_ALREADY_CONNECTED;
-            }
-            if (status == Status.OK) {
-                status = bus.registerSignalHandler("org.alljoyn.Bus", "BusConnectionLost", 
-                                                   this, busConnectionLost);
-            }
-            if (status == Status.OK) {
-                connectResult = bus.getAllJoynProxyObj().Connect(busAddress);
-                if (connectResult == AllJoynProxyObj.ConnectResult.Success) {
-                    this.busAddress = busAddress;
-                } else {
-                    status = Status.FAIL;
-                }
-            }
-            
-            /* 
-             * Part 2: look for an owner of this object's well-known name.
-             * Without this, method calls will not succeed.
-             */
-            if (status == Status.OK && !bus.getDBusProxyObj().NameHasOwner(getBusName())) {
-                status = bus.registerSignalHandler(
-                    "org.freedesktop.DBus", "NameOwnerChanged", this, nameOwnerChanged);
-            }
-            /* 
-             * NameOwnerChanged may have signalled before the handler was
-             * registered, so double check.
-             */
-            if (status == Status.OK && !bus.getDBusProxyObj().NameHasOwner(getBusName())) {
-                
-                /* Now wait for the NameOwnerChanged signal */
-                synchronized (this) {
-                    if (timeout == 0) {
-                        while (nameOwner == null) {
-                            wait();
-                        }
-                        if ("cancelled".equals(nameOwner)) {
-                            status = Status.CANCELLED;
-                        }
-                    } else {
-                        timeout += System.currentTimeMillis();
-                        while (nameOwner == null && System.currentTimeMillis() < timeout) {
-                            wait(timeout - System.currentTimeMillis());
-                        }
-                        if ("cancelled".equals(nameOwner)) {
-                            status = Status.CANCELLED;
-                        } else if (timeout <= System.currentTimeMillis()) {
-                            status = Status.TIMEOUT;
-                        }
-                    }
-                    nameOwner = null;
-                }
-            }
-            if (status == Status.OK) {
-                this.listener = listener;
-            }
-        } catch (BusException ex) {
-            BusException.log(ex);
-            status = Status.FAIL;
-        } catch (InterruptedException ex) {
-            BusException.log(ex);
-            status = Status.FAIL;
-        } finally {
-            if (status != Status.OK) {
-                disconnect();
-            }
-            bus.deregisterSignalHandler(this, nameOwnerChanged);
-        }
-        return status;
-    }
-
-    /**
-     * Requests to cancel the current connect request. 
-     *
-     * @see #connect(String)
-     */
-    public void cancelConnect() {
-        synchronized (this) {
-            nameOwner = "cancelled"; /* Not a valid bus name, so safe to use here */
-            notify();
-        }
-    }
-
-    /**
-     * Requests the local daemon to disconnect from the remote AllJoyn address
-     * previously connected via a call to {@link #connect(String)}.
-     * <p>
-     * This method does the following:
-     * <pre>
-     * busAttachment.getAllJoynProxyObj().Disconnect(busAddress);</pre>
-     */
-    public void disconnect() {
-        try {
-            listener = null;
-            bus.deregisterSignalHandler(this, busConnectionLost);
-            if (busAddress != null) {
-                bus.getAllJoynProxyObj().Disconnect(busAddress);
-                busAddress = null;
-            }
-        } catch (BusException ex) {
-            BusException.log(ex);
-            /* Ignore exception, assume already disconnected. */
-        }
     }
 }
 

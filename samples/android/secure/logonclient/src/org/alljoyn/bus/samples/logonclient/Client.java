@@ -19,9 +19,22 @@
 
 package org.alljoyn.bus.samples.logonclient;
 
+import java.util.concurrent.CountDownLatch;
+
+import org.alljoyn.bus.AuthListener;
+import org.alljoyn.bus.BusAttachment;
+import org.alljoyn.bus.BusException;
+import org.alljoyn.bus.BusListener;
+import org.alljoyn.bus.Mutable;
+import org.alljoyn.bus.ProxyBusObject;
+import org.alljoyn.bus.SessionListener;
+import org.alljoyn.bus.SessionOpts;
+import org.alljoyn.bus.Status;
+
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.Dialog;
+import android.app.ProgressDialog;
 import android.content.DialogInterface;
 import android.os.Bundle;
 import android.os.Handler;
@@ -42,15 +55,6 @@ import android.widget.ListView;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import org.alljoyn.bus.AuthListener;
-import org.alljoyn.bus.BusAttachment;
-import org.alljoyn.bus.BusException;
-import org.alljoyn.bus.FindNameListener;
-import org.alljoyn.bus.ProxyBusObject;
-import org.alljoyn.bus.Status;
-
-import java.util.concurrent.CountDownLatch;
-
 public class Client extends Activity {
     static {
         System.loadLibrary("alljoyn_java");
@@ -63,6 +67,8 @@ public class Client extends Activity {
     private static final int MESSAGE_SHOW_LOGON_DIALOG = 3;
     private static final int MESSAGE_AUTH_COMPLETE = 4;
     private static final int MESSAGE_POST_TOAST = 5;
+    private static final int MESSAGE_START_PROGRESS_DIALOG = 6;
+    private static final int MESSAGE_STOP_PROGRESS_DIALOG = 7;
 
     private static final String TAG = "SecureLogonClient";
 
@@ -73,6 +79,7 @@ public class Client extends Activity {
     private CountDownLatch mLatch;
     private String mUserName;
     private String mPassword;
+    private ProgressDialog mDialog;
     
     private Handler mHandler = new Handler() {
             @Override
@@ -99,6 +106,16 @@ public class Client extends Activity {
                 case MESSAGE_POST_TOAST:
                 	Toast.makeText(getApplicationContext(), (String) msg.obj, Toast.LENGTH_LONG).show();
                 	break;
+                case MESSAGE_START_PROGRESS_DIALOG:
+                    mDialog = ProgressDialog.show(Client.this, 
+                                                  "", 
+                                                  "Finding Security Service.\nPlease wait...", 
+                                                  true,
+                                                  true);
+                    break;
+                case MESSAGE_STOP_PROGRESS_DIALOG:
+                    mDialog.dismiss();
+                    break;
                 default:
                     break;
                 }
@@ -138,6 +155,7 @@ public class Client extends Activity {
 
         mAuthListener = new SrpLogonListener();
         mBusHandler.sendEmptyMessage(BusHandler.CONNECT);
+        mHandler.sendEmptyMessage(MESSAGE_START_PROGRESS_DIALOG);
     }
     
     @Override
@@ -225,7 +243,7 @@ public class Client extends Activity {
          *
          * The ALLJOYN_SRP_LOGON mechanism will request the username and password.
          */
-        public boolean requested(String authMechanism, int count, String userName,
+        public boolean requested(String authMechanism, String authPeer, int count, String userName,
                                  AuthRequest[] requests) {
             /* Collect the requests we're interested in to simplify processing below. */
             PasswordRequest passwordRequest = null;
@@ -256,32 +274,42 @@ public class Client extends Activity {
             return false;
         }
 
-        public void completed(String authMechanism, boolean authenticated) {
+        public void completed(String authMechanism, String authPeer, boolean authenticated) {
             sendUiMessage(MESSAGE_AUTH_COMPLETE, authenticated);
         }
     }
     
     class BusHandler extends Handler {
-        
+         
         private static final String SERVICE_NAME = "org.alljoyn.bus.samples.secure";
-
+        private static final short CONTACT_PORT=42;
+        
         private BusAttachment mBus;
         private ProxyBusObject mProxyObj;
         private SecureInterface mSecureInterface;
         
+        private int 	mSessionId;
+        private boolean mIsConnected;
+        private boolean mIsStoppingDiscovery;
+        
         public static final int CONNECT = 1;
-        public static final int DISCONNECT = 2;
-        public static final int PING = 3;
+        public static final int JOIN_SESSION = 2;
+        public static final int DISCONNECT = 3;
+        public static final int PING = 4;
 
         public BusHandler(Looper looper) {
             super(looper);
+            
+            mIsConnected = false;
+            mIsStoppingDiscovery = false;
         }
 
         @Override
         public void handleMessage(Message msg) {
             switch(msg.what) {
             case CONNECT: {
-                mBus = new BusAttachment(getClass().getName(), BusAttachment.RemoteMessage.Receive);
+            	org.alljoyn.bus.alljoyn.DaemonInit.PrepareDaemon(getApplicationContext());
+                mBus = new BusAttachment(getPackageName(), BusAttachment.RemoteMessage.Receive);
 
                 /*
                  * Register the AuthListener before calling connect() to ensure that everything is
@@ -295,6 +323,25 @@ public class Client extends Activity {
                     finish();
                     return;
                 }
+                
+                mBus.registerBusListener(new BusListener() {
+                  	@Override
+                  	public void foundAdvertisedName(String name, short transport, String namePrefix) {
+                  		logInfo(String.format("MyBusListener.foundAdvertisedName(%s, 0x%04x, %s)", name, transport, namePrefix));
+                  		/*
+                         * This client will only join the first service that it sees advertising
+                         * the indicated well-known name.  If the program is already a member of 
+                         * a session (i.e. connected to a service) we will not attempt to join 
+                         * another session.
+                         * It is possible to join multiple session however joining multiple 
+                         * sessions is not shown in this sample. 
+                         */
+                  		if(!mIsConnected){
+                  		    Message msg = obtainMessage(JOIN_SESSION, name);
+                  		    sendMessage(msg);
+                  		}
+                  	}
+                });
 
                 status = mBus.connect();
                 logStatus("BusAttachment.connect()", status);
@@ -303,53 +350,94 @@ public class Client extends Activity {
                     return;
                 }
                 
-                mProxyObj = mBus.getProxyBusObject(SERVICE_NAME, "/SecureService", 
-                                                   new Class[] { SecureInterface.class });
+                /*
+                 * Now find an instance of the AllJoyn object we want to call.  We start by looking for
+                 * a name, then connecting to the device that is advertising that name.
+                 *
+                 * In this case, we are looking for the well-known SERVICE_NAME.
+                 */
+                status = mBus.findAdvertisedName(SERVICE_NAME);
+                logStatus(String.format("BusAttachement.findAdvertisedName(%s)", SERVICE_NAME), status);
+                if (Status.OK != status) {
+                	finish();
+                	return;
+                }
+                break;
+            }
+            
+            case (JOIN_SESSION): {
+            	/*
+                 * If discovery is currently being stopped don't join to any other sessions.
+                 */
+                if (mIsStoppingDiscovery) {
+                    break;
+                }
+                
+                /*
+                 * In order to join the session, we need to provide the well-known
+                 * contact port.  This is pre-arranged between both sides as part
+                 * of the definition of the chat service.  As a result of joining
+                 * the session, we get a session identifier which we must use to 
+                 * identify the created session communication channel whenever we
+                 * talk to the remote side.
+                 */
+                short contactPort = CONTACT_PORT;
+                SessionOpts sessionOpts = new SessionOpts();
+                Mutable.IntegerValue sessionId = new Mutable.IntegerValue();
+                
+                Status status = mBus.joinSession((String) msg.obj, contactPort, sessionId, sessionOpts, new SessionListener(){
+                    @Override
+                    public void sessionLost(int sessionId) {
+                        mIsConnected = false;
+                        logInfo(String.format("MyBusListener.sessionLost(%d)", sessionId));
+                        mHandler.sendEmptyMessage(MESSAGE_START_PROGRESS_DIALOG);
+                    }
+                });
+                logStatus("BusAttachment.joinSession()", status);
+                    
+                if (status == Status.OK) {
+                	/*
+                     * To communicate with an AllJoyn object, we create a ProxyBusObject.  
+                     * A ProxyBusObject is composed of a name, path, sessionID and interfaces.
+                     * 
+                     * This ProxyBusObject is located at the well-known SERVICE_NAME, under path
+                     * "/SimpleService", uses sessionID of CONTACT_PORT, and implements the SimpleInterface.
+                     */
+                	mProxyObj =  mBus.getProxyBusObject(SERVICE_NAME, 
+                										"/SecureService",
+                										sessionId.value,
+                										new Class[] { SecureInterface.class });
 
-                mSecureInterface = mProxyObj.getInterface(SecureInterface.class);
-
-                status = mBus.findName(SERVICE_NAME, new FindNameListener() {
-                        public void foundName(String name, String guid, String namePrefix, 
-                                              String busAddress) {
-                            Status status = mProxyObj.connect(busAddress);
-                            logStatus("ProxyBusObject.connect()", status);
-                            if (status != Status.OK) {
-                                finish();
-                                return;
-                            }
-                            
-                            mBus.cancelFindName(SERVICE_NAME);
-                            logStatus("BusAttachment.cancelFindName()", status);
-                            if (status != Status.OK) {
-                                finish();
-                                return;
-                            }
-
-                        }
-                    public void lostAdvertisedName(String name, String guid, String namePrefix, String busAddr) { }
-                    });
-                logStatus("BusAttachment.findName()", status);
-                if (status != Status.OK) {
-                    finish();
-                    return;
+                	/* We make calls to the methods of the AllJoyn object through one of its interfaces. */
+                	mSecureInterface = mProxyObj.getInterface(SecureInterface.class);
+                	
+                	mSessionId = sessionId.value;
+                	mIsConnected = true;
+                	mHandler.sendEmptyMessage(MESSAGE_STOP_PROGRESS_DIALOG);
                 }
                 break;
             }
             
             case DISCONNECT: {
-                mProxyObj.disconnect();
+            	mIsStoppingDiscovery = true;
+            	if (mIsConnected) {
+                	Status status = mBus.leaveSession(mSessionId);
+                    logStatus("BusAttachment.leaveSession()", status);
+            	}
                 mBus.disconnect();
                 getLooper().quit();
                 break;
             }
             
             case PING: {
-                try {
-                    sendUiMessage(MESSAGE_PING, msg.obj);
-                    String reply = mSecureInterface.Ping((String) msg.obj);
-                    sendUiMessage(MESSAGE_PING_REPLY, reply);
-                } catch (BusException ex) {
-                    logException("SecureInterface.Ping()", ex);
+                if (mSecureInterface != null){
+                    try {
+                        sendUiMessage(MESSAGE_PING, msg.obj);
+                        String reply = mSecureInterface.Ping((String) msg.obj);
+                        sendUiMessage(MESSAGE_PING_REPLY, reply);
+                    } catch (BusException ex) {
+                        logException("SecureInterface.Ping()", ex);
+                    }
                 }
                 break;
             }
@@ -375,5 +463,14 @@ public class Client extends Activity {
         Message toastMsg = mHandler.obtainMessage(MESSAGE_POST_TOAST, log);
         mHandler.sendMessage(toastMsg);
         Log.e(TAG, log, ex);
+    }
+    
+    /*
+     * print the status or result to the Android log. If the result is the expected
+     * result only print it to the log.  Otherwise print it to the error log and
+     * Sent a Toast to the users screen. 
+     */
+    private void logInfo(String msg) {
+        Log.i(TAG, msg);
     }
 }

@@ -55,13 +55,14 @@ public class KeyStoreListenerTest extends TestCase {
     public class BusAuthListener implements AuthListener {
         private String authMechanismRequested;
 
-        public boolean requested(String mechanism, int count, String userName, 
+        public boolean requested(String mechanism, String authPeer, int count, String userName, 
                                  AuthRequest[] requests) {
             authMechanismRequested = mechanism;
             assertEquals("", userName);
             for (AuthRequest request : requests) {
                 if (request instanceof PasswordRequest) {
                     ((PasswordRequest) request).setPassword("123456".toCharArray());
+                } else if (request instanceof ExpirationRequest) {
                 } else {
                     return false;
                 }
@@ -69,7 +70,7 @@ public class KeyStoreListenerTest extends TestCase {
             return true;
         }
 
-        public void completed(String mechanism, boolean authenticated) {}
+        public void completed(String mechanism, String authPeer, boolean authenticated) {}
     }
 
     public KeyStoreListenerTest(String name) {
@@ -79,17 +80,50 @@ public class KeyStoreListenerTest extends TestCase {
     public void setUp() throws Exception {
         bus = new BusAttachment(getClass().getName());
         authListener = new BusAuthListener();
-        assertEquals(Status.OK, 
-                     bus.registerAuthListener("ALLJOYN_SRP_KEYX", authListener,
-                                              File.createTempFile("alljoyn", "ks").getAbsolutePath()));
+        if ( System.getProperty("os.name").startsWith("Windows")) {
+            assertEquals(Status.OK, 
+                    bus.registerAuthListener("ALLJOYN_SRP_KEYX", authListener));
+        } else if ( System.getProperty("java.vm.name").startsWith("Dalvik")) {
+            /*
+             * on some Android devices File.createTempFile trys to create a file in 
+             * a location we do not have permission to write to.  Resulting in a 
+             * java.io.IOException: Permission denied error.
+             * This code assumes that the junit tests will have file IO permission
+             * for /data/data/org.alljoyn.bus
+             */
+            assertEquals(Status.OK, 
+                    bus.registerAuthListener("ALLJOYN_SRP_KEYX", authListener,
+                            "/data/data/org.alljoyn.bus/files/alljoyn.ks"));
+        } else {
+            assertEquals(Status.OK, 
+                    bus.registerAuthListener("ALLJOYN_SRP_KEYX", authListener,
+                                             File.createTempFile("alljoyn", "ks").getAbsolutePath()));
+        }
+        
         service = new SecureService();
-        assertEquals(Status.OK, bus.registerBusObject(service, "/secure"));        
+        assertEquals(Status.OK, bus.registerBusObject(service, "/secure"));
 
         otherBus = new BusAttachment(getClass().getName() + ".other");
         otherAuthListener = new BusAuthListener();
-        assertEquals(Status.OK, 
-                     otherBus.registerAuthListener("ALLJOYN_SRP_KEYX", otherAuthListener,
-                                                   File.createTempFile("alljoyn_other", "ks").getAbsolutePath()));
+        if ( System.getProperty("os.name").startsWith("Windows")) {
+            assertEquals(Status.OK, 
+                    otherBus.registerAuthListener("ALLJOYN_SRP_KEYX", otherAuthListener));
+        } else if ( System.getProperty("java.vm.name").startsWith("Dalvik")) {
+            /*
+             * on some Android devices File.createTempFile trys to create a file in 
+             * a location we do not have permission to write to.  Resulting in a 
+             * java.io.IOException: Permission denied error.
+             * This code assumes that the junit tests will have file IO permission
+             * for /data/data/org.alljoyn.bus
+             */
+            assertEquals(Status.OK, 
+                    otherBus.registerAuthListener("ALLJOYN_SRP_KEYX", otherAuthListener,
+                            "/data/data/org.alljoyn.bus/files/alljoyn_other.ks"));
+        } else {
+            assertEquals(Status.OK, 
+                    otherBus.registerAuthListener("ALLJOYN_SRP_KEYX", otherAuthListener,
+                                                  File.createTempFile("alljoyn_other", "ks").getAbsolutePath()));
+        }
     }
 
     /* Must register key store listener before connecting, so setUp is split into two functions. */
@@ -103,6 +137,7 @@ public class KeyStoreListenerTest extends TestCase {
         assertEquals(Status.OK, otherBus.connect());
         ProxyBusObject proxyObj = otherBus.getProxyBusObject("org.alljoyn.bus.BusAttachmentTest",
                                                              "/secure", 
+                                                             BusAttachment.SESSION_ID_ANY,
                                                              new Class[] { SecureInterface.class });
         proxy = proxyObj.getInterface(SecureInterface.class);
     }
@@ -116,7 +151,7 @@ public class KeyStoreListenerTest extends TestCase {
         assertEquals(DBusProxyObj.ReleaseNameResult.Released, 
                      control.ReleaseName("org.alljoyn.bus.BusAttachmentTest"));
         bus.disconnect();
-        bus.deregisterBusObject(service);
+        bus.unregisterBusObject(service);
         bus = null;
     }
 
@@ -177,5 +212,24 @@ public class KeyStoreListenerTest extends TestCase {
         proxy.Ping("hello");
         assertEquals("ALLJOYN_SRP_KEYX", authListener.authMechanismRequested);
         assertEquals("ALLJOYN_SRP_KEYX", otherAuthListener.authMechanismRequested);
+    }
+
+    public void testGetSetKeyExpiration() throws Exception {
+        InMemoryKeyStoreListener keyStoreListener = new InMemoryKeyStoreListener();
+        bus.registerKeyStoreListener(keyStoreListener);
+        InMemoryKeyStoreListener otherKeyStoreListener = new InMemoryKeyStoreListener();
+        otherBus.registerKeyStoreListener(otherKeyStoreListener);
+        setUp2();
+
+        proxy.Ping("hello");
+        assertEquals("ALLJOYN_SRP_KEYX", authListener.authMechanismRequested);
+        assertEquals("ALLJOYN_SRP_KEYX", otherAuthListener.authMechanismRequested);
+
+        Mutable.StringValue peerGUID = new Mutable.StringValue();
+        assertEquals(Status.OK, bus.getPeerGUID(otherBus.getUniqueName(), peerGUID));
+        assertEquals(Status.OK, bus.setKeyExpiration(peerGUID.value, 1000));
+        Mutable.IntegerValue expiration = new Mutable.IntegerValue();
+        assertEquals(Status.OK, bus.getKeyExpiration(peerGUID.value, expiration));
+        assertTrue(expiration.value <= 1000);
     }
 }

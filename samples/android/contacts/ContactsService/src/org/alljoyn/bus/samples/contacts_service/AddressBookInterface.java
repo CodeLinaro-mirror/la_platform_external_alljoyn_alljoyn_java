@@ -19,21 +19,21 @@ package org.alljoyn.bus.samples.contacts_service;
 import org.alljoyn.bus.BusException;
 import org.alljoyn.bus.annotation.BusInterface;
 import org.alljoyn.bus.annotation.BusMethod;
+import org.alljoyn.bus.annotation.AccessPermission;
 
 /*
  * AddressBookInterface is an example of an AllJoyn interface that uses complex
- * data types to publish simple contact information.
+ * data types.
  */
 @BusInterface (name = "org.alljoyn.bus.addressbook")
 public interface AddressBookInterface {
     /*
      * The BusMethod annotation signifies that this function should be used as part of the AllJoyn
-     * interface.  
-     * for this BusMethod we have manually specified the signature and replySignature.  In most 
-     * circumstances runtime can figure out what the signature should be.
+     * interface.  For this BusMethod we have manually specified the signature and replySignature.
+     * In most circumstances runtime can figure out what the signature should be.
      * 
      * In this instance we inform the bus that the input is a String and integer. while the output
-     * is a struct.  All AllJoyn structs must specify there marshaling order using the the @position 
+     * is a struct.  All AllJoyn structs must specify their marshaling order using the the @position
      * annotation see Contact.java  
      *
      * replySignature could also be "(sa(sis)a(sis))" however it is best to let runtime figure out 
@@ -41,14 +41,21 @@ public interface AddressBookInterface {
      * 
      * All methods that use the BusMethod annotation can throw a BusException and should indicate
      * this fact.
+     *
+     * The AccessPermission annotation signifies that this function uses system resources that
+     * require system permission "android.permission.READ_CONTACTS". Thus the application should
+     * declare the required permissions in its manifest file. If there are more than one permission
+     * item, they should be separated by ';'.
      */
     @BusMethod(signature = "si", replySignature = "r")
+    @AccessPermission("android.permission.READ_CONTACTS")
     public Contact getContact(String name, int userId) throws BusException;
 
     /*
      * the replySignature indicates that this BusMethod will return an array of structs.
      */
     @BusMethod(replySignature = "ar")
+    @AccessPermission("android.permission.READ_CONTACTS")
     public NameId[] getAllContactNames() throws BusException;
 }
 

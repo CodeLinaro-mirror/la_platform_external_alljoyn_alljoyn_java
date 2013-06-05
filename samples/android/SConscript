@@ -1,4 +1,4 @@
-# Copyright 2010 - 2011, Qualcomm Innovation Center, Inc.
+# Copyright 2010-2011, 2013 Qualcomm Innovation Center, Inc.
 # 
 #    Licensed under the Apache License, Version 2.0 (the "License");
 #    you may not use this file except in compliance with the License.
@@ -15,48 +15,70 @@
 
 Import('env')
 
+# Set the ABI based on the CPU
+if(env['CPU'] == 'arm'):
+    android_eabi = 'armeabi'
+else:
+    android_eabi = 'x86'
+
+# The return value is the collection of files installed in the build destination.
+returnValue = []
+
 # Application samples
 for sample in ['simple/client', 
                'simple/service', 
+               'simple/wfd_service',
+               'chat', 
+               'raw/client', 
+               'raw/service', 
                'secure/logonclient', 
                'secure/rsaclient', 
                'secure/srpclient', 
                'secure/service', 
-               'chat',
                'properties/PropertiesClient',
                'properties/PropertiesService',
                'contacts/ContactsClient',
-               'contacts/ContactsService']:
-    env.Install('$DISTDIR/samples/%s' % sample, 
+               'contacts/ContactsService',
+               'sessionless/client',
+               'sessionless/service']:
+    returnValue += env.Install('$JAVA_DISTDIR/samples/%s' % sample, 
                 ['%s/AndroidManifest.xml' % sample,
                  '%s/.classpath' % sample,
-                 '%s/default.properties' % sample,
+                 '%s/project.properties' % sample,
                  '%s/.project' % sample,
                  '%s/res' % sample,
                  '%s/src' % sample])
-    env.Install('$DISTDIR/samples/%s/libs' % sample, '$JARDIR/alljoyn.jar')
-    env.Install('%s/libs' % sample, '$JARDIR/alljoyn.jar')
-    if env['OS'] == 'android' and env['CPU'] == 'arm':
-        env.Install('$DISTDIR/samples/%s/libs/armeabi' % sample, '$DISTDIR/lib/liballjoyn_java.so')
-        env.Install('%s/libs/armeabi' % sample, '$DISTDIR/lib/liballjoyn_java.so')
+    returnValue += env.Install('$JAVA_DISTDIR/samples/%s/libs' % sample, '$JARDIR/alljoyn.jar')
+    returnValue += env.Install('%s/libs' % sample, '$JARDIR/alljoyn.jar')
+    returnValue += env.Install('$JAVA_DISTDIR/samples/%s/libs/%s' % (sample, android_eabi), '$JAVA_DISTDIR/lib/liballjoyn_java.so')
+    returnValue += env.Install('%s/libs/%s' % (sample, android_eabi), '$JAVA_DISTDIR/lib/liballjoyn_java.so')
 
-env.Install('$DISTDIR/samples', 'README.txt')
+returnValue += env.Install('$JAVA_DISTDIR/samples', 'README.txt')
+
+# install the alljoyn_java.jar and liballjoyn_java.so into the shared 
+# keystore samples at this time the shared keystore samples are not being placed
+# in the dist folder if they are the samples could be moved into the Application 
+# samples loop shown above.
+for sample in ['secure/sharedks/service',
+               'secure/sharedks/srpclientA',
+               'secure/sharedks/srpclientB',
+               'sessions']:
+    returnValue += env.Install('%s/libs' % sample, '$JARDIR/alljoyn.jar')
+    returnValue += env.Install('%s/libs/%s' % (sample, android_eabi), '$JAVA_DISTDIR/lib/liballjoyn_java.so')
 
 # Unit test runner
-build_dir = '#build/${OS}/${CPU}/${VARIANT}'
-env.Install(build_dir + '/test', 
+env.Install('$JAVA_TESTDIR',
             ['test/AndroidManifest.xml',
              'test/.classpath',
-             'test/default.properties',
+             'test/project.properties',
              'test/.project',
              'test/res',
              'test/src'])
-env.Install(build_dir + '/test/libs', '$JARDIR/alljoyn.jar')
-env.Install(build_dir + '/test/libs', '$JARDIR/alljoyn_test.jar')
-if env['OS'] == 'android' and env['CPU'] == 'arm':
-    env.Install(build_dir + '/test/libs/armeabi', '$DISTDIR/lib/liballjoyn_java.so')
-    env.Install('./test/libs/armeabi', '$DISTDIR/lib/liballjoyn_java.so')
-    env.Install('./test/libs', '$JARDIR/alljoyn.jar')
-    env.Install('./test/libs', '$JARDIR/alljoyn_test.jar')
-   
- 
+env.Install('$JAVA_TESTDIR' + '/libs', '$JARDIR/alljoyn.jar')
+env.Install('$JAVA_TESTDIR' + '/libs', '$JARDIR/alljoyn_test.jar')
+env.Install('$JAVA_TESTDIR' + '/libs/%s' % android_eabi, '$JAVA_DISTDIR/lib/liballjoyn_java.so')
+env.Install('./test/libs/%s' % android_eabi, '$JAVA_DISTDIR/lib/liballjoyn_java.so')
+env.Install('./test/libs', '$JARDIR/alljoyn.jar')
+env.Install('./test/libs', '$JARDIR/alljoyn_test.jar')
+
+Return('returnValue')

@@ -68,6 +68,7 @@ public class IntrospectionListenerTest extends TestCase {
 
         ProxyBusObject remoteObj = bus.getProxyBusObject("org.alljoyn.bus.IntrospectionListenerTest",
                                                          "/introspectionlistener",
+                                                         BusAttachment.SESSION_ID_ANY,
                                                          new Class[] { Introspectable.class });
         Introspectable introspectable = remoteObj.getInterface(Introspectable.class);
         String actual = introspectable.Introspect();
@@ -78,5 +79,8 @@ public class IntrospectionListenerTest extends TestCase {
             introspection +
             "</node>\n";
         assertEquals(expected, actual);
+
+        bus.release();
+        bus = null;
     }
 }

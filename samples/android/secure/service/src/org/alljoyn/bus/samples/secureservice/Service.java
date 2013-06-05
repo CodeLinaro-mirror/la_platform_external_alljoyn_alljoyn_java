@@ -19,9 +19,18 @@
 
 package org.alljoyn.bus.samples.secureservice;
 
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Random;
+import java.util.concurrent.CountDownLatch;
+
 import org.alljoyn.bus.AuthListener;
 import org.alljoyn.bus.BusAttachment;
+import org.alljoyn.bus.BusListener;
+import org.alljoyn.bus.SessionPortListener;
 import org.alljoyn.bus.BusObject;
+import org.alljoyn.bus.Mutable;
+import org.alljoyn.bus.SessionOpts;
 import org.alljoyn.bus.Status;
 
 import android.app.Activity;
@@ -45,11 +54,6 @@ import android.widget.EditText;
 import android.widget.ListView;
 import android.widget.TextView;
 import android.widget.Toast;
-
-import java.util.HashMap;
-import java.util.Map;
-import java.util.Random;
-import java.util.concurrent.CountDownLatch;
 
 public class Service extends Activity {
     static {
@@ -278,11 +282,11 @@ public class Service extends Activity {
          *
          * This simply defers to the specific listener based on the mechanism in use.
          */
-        public boolean requested(String mechanism, int count, String userName, 
+        public boolean requested(String mechanism, String peer, int count, String userName, 
                                  AuthRequest[] requests) {
             AuthListener listener = mAuthListeners.get(mechanism);
             if (listener != null) {
-                return listener.requested(mechanism, count, userName, requests);
+                return listener.requested(mechanism, peer, count, userName, requests);
             } else {
                 return false;
             }
@@ -293,10 +297,10 @@ public class Service extends Activity {
          *
          * This simply defers to the specific listener based on the mechanism in use.
          */
-        public void completed(String mechanism, boolean authenticated) {
+        public void completed(String mechanism, String authPeer, boolean authenticated) {
             AuthListener listener = mAuthListeners.get(mechanism);
             if (listener != null) {
-                listener.completed(mechanism, authenticated);
+                listener.completed(mechanism, authPeer, authenticated);
             }
             sendUiMessage(MESSAGE_AUTH_COMPLETE, authenticated);
         }
@@ -315,7 +319,7 @@ public class Service extends Activity {
             mGeneratePassword = true;
         }
             
-        public boolean requested(String mechanism, int count, String userName,
+        public boolean requested(String mechanism, String peer, int count, String userName,
                                  AuthRequest[] requests) {
             if (mGeneratePassword) {
                 mGeneratePassword = false;
@@ -330,7 +334,7 @@ public class Service extends Activity {
             return true;
         }
 
-        public void completed(String mechanism, boolean authenticated) {
+        public void completed(String mechanism, String authPeer, boolean authenticated) {
             mGeneratePassword = true;
         }
     }
@@ -356,7 +360,7 @@ public class Service extends Activity {
          * A pre-computed token called the logon entry may also be supplied instead of the given
          * password.  See LogonEntryRequest.
          */
-        public boolean requested(String mechanism, int count, String userName,
+        public boolean requested(String mechanism, String peer, int count, String userName,
                                  AuthRequest[] requests) {
             char[] password = mUserNamePassword.get(userName);
             if (password != null) {
@@ -369,14 +373,14 @@ public class Service extends Activity {
             return true;
         }
 
-        public void completed(String mechanism, boolean authenticated) {
+        public void completed(String mechanism, String peer, boolean authenticated) {
         }
     }
 
     /* The RSA Key eXchange listener uses X.509 certificates to authenticate. */
     class RsaKeyXListener implements AuthListener {
 
-        public boolean requested(String mechanism, int count, String userName,
+        public boolean requested(String mechanism, String peer, int count, String userName,
                                  AuthRequest[] requests) {
             /* Collect the requests we're interested in to simplify processing below. */
             PasswordRequest passwordRequest = null;
@@ -433,7 +437,7 @@ public class Service extends Activity {
             return false;
         }
 
-        public void completed(String mechanism, boolean authenticated) {
+        public void completed(String mechanism, String peer, boolean authenticated) {
         }
     }
 
@@ -449,6 +453,8 @@ public class Service extends Activity {
     class BusHandler extends Handler {
         
         private static final String SERVICE_NAME = "org.alljoyn.bus.samples.secure";
+        private static final short CONTACT_PORT = 42;
+        
         private BusAttachment mBus;
 
         public static final int CONNECT = 1;
@@ -462,7 +468,8 @@ public class Service extends Activity {
         public void handleMessage(Message msg) {
             switch (msg.what) {
             case CONNECT: { 
-                mBus = new BusAttachment(getClass().getName(), BusAttachment.RemoteMessage.Receive);
+            	org.alljoyn.bus.alljoyn.DaemonInit.PrepareDaemon(getApplicationContext());
+                mBus = new BusAttachment(getPackageName(), BusAttachment.RemoteMessage.Receive);
                 
                 /*
                  * Register the AuthListener before calling connect() to ensure that everything is
@@ -476,7 +483,9 @@ public class Service extends Activity {
                     finish();
                     return;
                 }
-
+                
+                mBus.registerBusListener(new BusListener());
+                         
                 status = mBus.registerBusObject(mSecureService, "/SecureService");
                 logStatus("BusAttachment.registerBusObject()", status);
                 if (status != Status.OK) {
@@ -484,17 +493,72 @@ public class Service extends Activity {
                     return;
                 }
                 
-                status = mBus.connect(SERVICE_NAME);
+                status = mBus.connect();
                 logStatus("BusAttachment.connect()", status);
                 if (status != Status.OK) {
                     finish();
                     return;
                 }
+                
+                /*
+                 * Create a new session listening on the contact port of the chat service.
+                 */
+                Mutable.ShortValue contactPort = new Mutable.ShortValue(CONTACT_PORT);
+                
+                SessionOpts sessionOpts = new SessionOpts();
+                sessionOpts.traffic = SessionOpts.TRAFFIC_MESSAGES;
+                sessionOpts.isMultipoint = false;
+                sessionOpts.proximity = SessionOpts.PROXIMITY_ANY;
+                sessionOpts.transports = SessionOpts.TRANSPORT_ANY;
+
+                status = mBus.bindSessionPort(contactPort, sessionOpts, new SessionPortListener() { 
+                    @Override
+                    public boolean acceptSessionJoiner(short sessionPort, String joiner, SessionOpts sessionOpts) {
+                        logInfo(String.format("MyBusListener.acceptSessionJoiner(%d, %s, %s)", sessionPort, joiner, 
+                            sessionOpts.toString()));
+                        if (sessionPort == CONTACT_PORT) {
+                            return true;
+                        } else {
+                            return false;
+                        }
+                    }
+                });
+                logStatus("BusAttachment.bindSessionPort()", status);
+                if (status != Status.OK) {
+                    finish();
+                    return;
+                }
+                
+                /*
+                 * request a well-known name from the bus
+                 */
+                int flag = BusAttachment.ALLJOYN_REQUESTNAME_FLAG_REPLACE_EXISTING | BusAttachment.ALLJOYN_REQUESTNAME_FLAG_DO_NOT_QUEUE;
+                
+                status = mBus.requestName(SERVICE_NAME, flag);
+                logStatus(String.format("BusAttachment.requestName(%s, 0x%08x)", SERVICE_NAME, flag), status);
+                if (status == Status.OK) {
+                	/*
+                	 * If we successfully obtain a well-known name from the bus 
+                	 * advertise the same well-known name
+                	 */
+                	status = mBus.advertiseName(SERVICE_NAME, SessionOpts.TRANSPORT_ANY);
+                    logStatus(String.format("BusAttachement.advertiseName(%s)", SERVICE_NAME), status);
+                    if (status != Status.OK) {
+                    	/*
+                         * If we are unable to advertise the name, release
+                         * the well-known name from the local bus.
+                         */
+                        status = mBus.releaseName(SERVICE_NAME);
+                        logStatus(String.format("BusAttachment.releaseName(%s)", SERVICE_NAME), status);
+                    	finish();
+                    	return;
+                    }
+                }                
                 break;
             }
             
             case DISCONNECT: {
-                mBus.deregisterBusObject(mSecureService);
+                mBus.unregisterBusObject(mSecureService);
                 mBus.disconnect();
                 mBusHandler.getLooper().quit();
                 break;   
@@ -515,5 +579,14 @@ public class Service extends Activity {
             mHandler.sendMessage(toastMsg);
             Log.e(TAG, log);
         }
+    }
+    
+    /*
+     * print the status or result to the Android log. If the result is the expected
+     * result only print it to the log.  Otherwise print it to the error log and
+     * Sent a Toast to the users screen. 
+     */
+    private void logInfo(String msg) {
+            Log.i(TAG, msg);
     }
 }

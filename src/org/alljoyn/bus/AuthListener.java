@@ -19,6 +19,32 @@ package org.alljoyn.bus;
 /**
  * Authentication listeners are responsible for handling AllJoyn authentication
  * requests.
+ *
+ * Listener objects are the Java objects that handle notification events and are
+ * called from AllJoyn in the context of one of its threads.  All listener
+ * objects are expected to be multithread safe (MT-Safe) between construction
+ * and destruction.  
+ *
+ * This rule extends to other objects accessed during processing of
+ * notifications.  For example, it is a programming error to allow a notifiation
+ * method to update a collection in another object without serializing access
+ * to the collection.
+ *
+ * The important consideration in this case is that as soon as one sets up a
+ * listener object to receive notifications from AllJoyn, one is implicitly
+ * dealing with multithreaded code.
+ *
+ * Since listener objects generally run in the context of the AllJoyn thread
+ * which manages reception of events, If a blocking AllJoyn call is made in 
+ * the context of a notification, the necessary and sufficient conditions for
+ * deadlock are established.
+ *
+ * The important consideration in this case is that when one receives a
+ * notification from AllJoyn, that notification is executing in the context of
+ * an AllJoyn thread.  If one makes a blocking call back into AllJoyn on that
+ * thread, a deadlock cycle is likely, and if this happens your bus attachment
+ * receive thread will deadlock (with itself).  The deadlock is typically broken
+ * after a bus timeout eventually happens.
  */
 public interface AuthListener {
 
@@ -29,6 +55,7 @@ public interface AuthListener {
         String certificateChain;
         String privateKey;
         byte[] logonEntry;
+        Integer expiration;
 
         Credentials() {}
     }
@@ -141,7 +168,7 @@ public interface AuthListener {
 
         /**
          * Sets a logon entry. For example for the Secure Remote
-         * Password protocol in RFC 5045, a logon entry encodes the
+         * Password protocol in RFC 5054, a logon entry encodes the
          * N,g, s and v parameters. An SRP logon entry has the form
          * N:g:s:v where N,g,s, and v are ASCII encoded hexadecimal
          * strings and are seperated by colons.
@@ -150,6 +177,29 @@ public interface AuthListener {
          */
         public void setLogonEntry(char[] logonEntry) {
             credentials.logonEntry = BusAttachment.encode(logonEntry);
+        }
+    }
+
+    /** Authentication request to set an expiration time for the credentials. */
+    class ExpirationRequest extends AuthRequest {
+
+        ExpirationRequest(Credentials credentials) {
+            this.credentials = credentials;
+        }
+
+        /**
+         * Sets an expiration time in seconds relative to the current time for
+         * the credentials. This value is optional and can be set on any
+         * response to a credentials request. After the specified expiration
+         * time has elapsed any secret keys based on the provided credentials
+         * are invalidated and a new authentication exchange will be
+         * required. If an expiration is not set the default expiration time for
+         * the requested authentication mechanism is used.
+         *
+         * @param expiration the expiration time in seconds
+         */
+        public void setExpiration(int expiration) { 
+            credentials.expiration = expiration;
         }
     }
 
@@ -179,8 +229,15 @@ public interface AuthListener {
      * A count allows the listener to decide whether to allow or reject mutiple
      * authentication attempts to the same peer.
      *
+     * Any implementation of this function must be multithread safe.  See the
+     * class documentation for details.
+     *
      * @param mechanism the name of the authentication mechanism issuing the
      *                  request
+     * @param peerName  the name of the remote peer being authenticated.  On the
+     *                  initiating side this will be a well-known-name for the
+     *                  remote peer. On the accepting side this will be the
+     *                  unique bus name for the remote peer.
      * @param count the count (starting at 1) of the number of authentication
      *              request attempts made
      * @param userName the user name for the credentials being requested.  If
@@ -193,16 +250,23 @@ public interface AuthListener {
      *         rejected.  If the request is rejected the authentication is
      *         complete.
      */
-    boolean requested(String mechanism, int count, String userName,
+    boolean requested(String mechanism, String peerName, int count, String userName,
                       AuthRequest[] requests);
 
     /**
      * Called by the authentication engine when all authentication attempts are
      * completed.
      *
+     * Any implementation of this function must be multithread safe.  See the
+     * class documentation for details.
+     *
      * @param mechanism the name of the authentication mechanism that was used
      *                  or an empty string if the authentication failed
+     * @param peerName  the name of the remote peer being authenticated.  On the
+     *                  initiating side this will be a well-known-name for the
+     *                  remote peer. On the accepting side this will be the
+     *                  unique bus name for the remote peer.
      * @param authenticated {@code true} if the authentication succeeded
      */
-    void completed(String mechanism, boolean authenticated);
+    void completed(String mechanism, String peerName, boolean authenticated);
 }

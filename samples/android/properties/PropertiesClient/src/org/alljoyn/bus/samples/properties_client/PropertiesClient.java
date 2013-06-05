@@ -21,11 +21,15 @@ package org.alljoyn.bus.samples.properties_client;
 
 import org.alljoyn.bus.BusAttachment;
 import org.alljoyn.bus.BusException;
-import org.alljoyn.bus.FindNameListener;
+import org.alljoyn.bus.BusListener;
+import org.alljoyn.bus.Mutable;
 import org.alljoyn.bus.ProxyBusObject;
+import org.alljoyn.bus.SessionListener;
+import org.alljoyn.bus.SessionOpts;
 import org.alljoyn.bus.Status;
 
 import android.app.Activity;
+import android.app.ProgressDialog;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
@@ -37,12 +41,12 @@ import android.view.MenuInflater;
 import android.view.MenuItem;
 import android.view.View;
 import android.widget.AdapterView;
+import android.widget.AdapterView.OnItemSelectedListener;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
-import android.widget.AdapterView.OnItemSelectedListener;
 
 /*
  * Properties Client sample code.
@@ -59,6 +63,8 @@ public class PropertiesClient extends Activity {
     private static final int MESSAGE_UPDATE_BACKGROUND_COLOR = 1;
     private static final int MESSAGE_UPDATE_TEXT_SIZE = 2;
     private static final int MESSAGE_POST_TOAST = 3;
+    private static final int MESSAGE_START_PROGRESS_DIALOG = 4;
+    private static final int MESSAGE_STOP_PROGRESS_DIALOG = 5;
     
     // Values used to as default text sizes. tiny/small/medium/regular/large/x-large
     private static final int TEXT_TINY = 8;
@@ -81,6 +87,7 @@ public class PropertiesClient extends Activity {
     Menu menu;
     
     private BusHandler mBusHandler;
+    private ProgressDialog mDialog;
 
     private Handler mHandler = new Handler() {
         @Override
@@ -96,6 +103,16 @@ public class PropertiesClient extends Activity {
                 break;
             case MESSAGE_POST_TOAST:
                 Toast.makeText(getApplicationContext(), (String) msg.obj, Toast.LENGTH_LONG).show();
+                break;
+            case MESSAGE_START_PROGRESS_DIALOG:
+                mDialog = ProgressDialog.show(PropertiesClient.this, 
+                                              "", 
+                                              "Finding Properties Service.\nPlease wait...", 
+                                              true,
+                                              true);
+                break;
+            case MESSAGE_STOP_PROGRESS_DIALOG:
+                mDialog.dismiss();
                 break;
             default:
                 break;
@@ -144,6 +161,7 @@ public class PropertiesClient extends Activity {
 
         /* Connect to an AllJoyn object. */
         mBusHandler.sendEmptyMessage(BusHandler.CONNECT);
+        mHandler.sendEmptyMessage(MESSAGE_START_PROGRESS_DIALOG);
     }
     
     @Override
@@ -306,25 +324,56 @@ public class PropertiesClient extends Activity {
 
         // Values used by mBusHandler to specify different types of messages
         public static final int CONNECT = 1;
-        public static final int DISCONNECT = 2;
-        public static final int GET_BACKGROUND_COLOR_PROPERTY = 3;
-        public static final int SET_BACKGROUND_COLOR_PROPERTY = 4;
-        public static final int GET_TEXT_SIZE_PROPERTY = 5;
-        public static final int SET_TEXT_SIZE_PROPERTY = 6;
+        public static final int JOIN_SESSION = 2;
+        public static final int DISCONNECT = 3;
+        public static final int GET_BACKGROUND_COLOR_PROPERTY = 4;
+        public static final int SET_BACKGROUND_COLOR_PROPERTY = 5;
+        public static final int GET_TEXT_SIZE_PROPERTY = 6;
+        public static final int SET_TEXT_SIZE_PROPERTY = 7;
+        
 
         private BusAttachment mBus;
         private ProxyBusObject mProxyObj;
         private PropertiesInterface mPropertiesInterface;
         
+        private int 	mSessionId;
+        private boolean mIsConnected;
+        private boolean mIsStoppingDiscovery;
+        
+        private static final short CONTACT_PORT=42;
+        
         public BusHandler(Looper looper) {
             super(looper);
+            
+            mIsConnected = false;
+            mIsStoppingDiscovery = false;
         }
 
         public void handleMessage(Message msg) {
             switch(msg.what) {
             case (CONNECT): {
-                mBus = new BusAttachment(getClass().getName(), BusAttachment.RemoteMessage.Receive);
-
+            	org.alljoyn.bus.alljoyn.DaemonInit.PrepareDaemon(getApplicationContext());
+                mBus = new BusAttachment(getPackageName(), BusAttachment.RemoteMessage.Receive);
+                
+                mBus.registerBusListener(new BusListener() {
+                    @Override
+                    public void foundAdvertisedName(String name, short transport, String namePrefix) {
+                    	logInfo(String.format("MyBusListener.foundAdvertisedName(%s, 0x%04x, %s)", name, transport, namePrefix));
+                    	/*
+                         * This client will only join the first service that it sees advertising
+                         * the indicated well-known name.  If the program is already a member of 
+                         * a session (i.e. connected to a service) we will not attempt to join 
+                         * another session.
+                         * It is possible to join multiple session however joining multiple 
+                         * sessions is not shown in this sample. 
+                         */
+                    	if(!mIsConnected){
+                    	    Message msg = obtainMessage(JOIN_SESSION, name);
+                    	    sendMessage(msg);
+                    	}
+                    }
+                });
+                
                 // Connect the BusAttachment with the bus.
                 Status status = mBus.connect();
                 logStatus("BusAttachment.connect()", status);
@@ -332,58 +381,82 @@ public class PropertiesClient extends Activity {
                     finish();
                     return;
                 }
-
-                mProxyObj =  mBus.getProxyBusObject(SERVICE_NAME,
-                                                    "/testProperties",
-                                                    new Class<?>[] { PropertiesInterface.class });
-
-                mPropertiesInterface = mProxyObj.getInterface(PropertiesInterface.class);
-
-                status = mBus.findName(SERVICE_NAME, new FindNameListener() {
-                    public void foundName(String name, String guid, String namePrefix, 
-                                          String busAddress) {
-
-                        Status status = mProxyObj.connect(busAddress);
-                        logStatus("ProxyBusObject.connect()", status);
-                        if (status != Status.OK) {
-                            finish();
-                            return;
-                        }
-
-                        mBus.cancelFindName(SERVICE_NAME);
-                        logStatus("BusAttachment.cancelFindName()", status);
-                        if (status != Status.OK) {
-                            finish();
-                            return;
-                        }
+                                
+                status = mBus.findAdvertisedName(SERVICE_NAME);
+                logStatus("BusAttachement.findAdvertisedName()", status);
+                if (Status.OK != status) {
+                	finish();
+                	return;
+                }
+                break;
+            }
+            case (JOIN_SESSION): {
+            	/*
+                 * If discovery is currently being stopped don't join to any other sessions.
+                 */
+                if (mIsStoppingDiscovery) {
+                    break;
+                }
+                
+                /*
+                 * In order to join the session, we need to provide the well-known
+                 * contact port.  This is pre-arranged between both sides as part
+                 * of the definition of the chat service.  As a result of joining
+                 * the session, we get a session identifier which we must use to 
+                 * identify the created session communication channel whenever we
+                 * talk to the remote side.
+                 */
+                short contactPort = CONTACT_PORT;
+                SessionOpts sessionOpts = new SessionOpts();
+                Mutable.IntegerValue sessionId = new Mutable.IntegerValue();
+                
+                Status status = mBus.joinSession((String) msg.obj, contactPort, sessionId, sessionOpts, new SessionListener(){
+                    @Override
+                    public void sessionLost(int sessionId) {
+                        mIsConnected = false;
+                        logInfo(String.format("MyBusListener.sessionLost(%d)", sessionId));
+                        mHandler.sendEmptyMessage(MESSAGE_START_PROGRESS_DIALOG);
                     }
-                        
-                    public void lostAdvertisedName(String name, String guid, String namePrefix, String busAddr) { }
-
                 });
-                logStatus("BusAttachment.findName()", status);
-                if (status != Status.OK) {
-                    finish();
-                    return;
+                logStatus("BusAttachment.joinSession()", status);
+                if (status == Status.OK) {
+                	mProxyObj =  mBus.getProxyBusObject(SERVICE_NAME,
+                										"/testProperties",
+                										sessionId.value,
+                										new Class<?>[] { PropertiesInterface.class });
+
+                	mPropertiesInterface = mProxyObj.getInterface(PropertiesInterface.class);
+                	mSessionId = sessionId.value;
+                	mIsConnected = true;
+                	mHandler.sendEmptyMessage(MESSAGE_STOP_PROGRESS_DIALOG);
                 }
                 break;
             }
             case (DISCONNECT): {
-                mProxyObj.disconnect();
+            	mIsStoppingDiscovery = true;
+            	if (mIsConnected) {
+                	Status status = mBus.leaveSession(mSessionId);
+                    logStatus("BusAttachment.leaveSession()", status);
+            	}
                 mBus.disconnect();
                 getLooper().quit();
                 break;
             }
             case (GET_BACKGROUND_COLOR_PROPERTY): {
+            	if (!mIsConnected) {
+            		break;
+            	}
                 try {
                     String backgroundColor = mPropertiesInterface.getBackGroundColor();
                     mHandler.sendMessage(mHandler.obtainMessage(MESSAGE_UPDATE_BACKGROUND_COLOR, backgroundColor));
                 } catch (BusException e) {
-                    logException(getString(R.string.get_properties_error), e);
                 }
                 break;
             }
             case (SET_BACKGROUND_COLOR_PROPERTY): {
+            	if (!mIsConnected) {
+            		break;
+            	}
                 try {
                     mPropertiesInterface.setBackGroundColor((String)msg.obj);
                     mHandler.sendMessage(mHandler.obtainMessage(MESSAGE_UPDATE_BACKGROUND_COLOR, (String) msg.obj));
@@ -393,6 +466,9 @@ public class PropertiesClient extends Activity {
                 break;
             }
             case (GET_TEXT_SIZE_PROPERTY): {
+            	if (!mIsConnected) {
+            		break;
+            	}
                 try {
                     int textSize = mPropertiesInterface.getTextSize();
                     Message textMsg = mHandler.obtainMessage(MESSAGE_UPDATE_TEXT_SIZE);
@@ -404,6 +480,9 @@ public class PropertiesClient extends Activity {
                 break;
             }
             case (SET_TEXT_SIZE_PROPERTY): {
+            	if (!mIsConnected) {
+            		break;
+            	}
                 try {
                     mPropertiesInterface.setTextSize(msg.arg1);
                     Message textMsg = mHandler.obtainMessage(MESSAGE_UPDATE_TEXT_SIZE);
@@ -436,5 +515,14 @@ public class PropertiesClient extends Activity {
         Message toastMsg = mHandler.obtainMessage(MESSAGE_POST_TOAST, log);
         mHandler.sendMessage(toastMsg);
         Log.e(TAG, log, ex);
+    }
+    
+    /*
+     * print the status or result to the Android log. If the result is the expected
+     * result only print it to the log.  Otherwise print it to the error log and
+     * Sent a Toast to the users screen. 
+     */
+    private void logInfo(String msg) {
+            Log.i(TAG, msg);
     }
 }

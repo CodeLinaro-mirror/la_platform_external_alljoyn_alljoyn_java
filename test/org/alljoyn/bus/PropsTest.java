@@ -81,6 +81,7 @@ public class PropsTest extends TestCase {
         /* Get a remote object */
         ProxyBusObject remoteObj = bus.getProxyBusObject("org.alljoyn.bus.samples.props",
                                                          "/testProperties",
+                                                         BusAttachment.SESSION_ID_ANY,
                                                          new Class<?>[] { PropsInterface.class,
                                                                           Properties.class });
         PropsInterface proxy = remoteObj.getInterface(PropsInterface.class);
@@ -100,5 +101,8 @@ public class PropsTest extends TestCase {
         Map<String, Variant> map = properties.GetAll("org.alljoyn.bus.PropsInterface");
         assertEquals("MyNewValue", map.get("StringProp").getObject(String.class));
         assertEquals(6, (int)map.get("IntProp").getObject(Integer.class));
+
+        bus.release();
+        bus = null;
    }
 }

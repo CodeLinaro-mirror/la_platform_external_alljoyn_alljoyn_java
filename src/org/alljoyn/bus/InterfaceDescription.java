@@ -16,18 +16,23 @@
 
 package org.alljoyn.bus;
 
-import org.alljoyn.bus.annotation.BusInterface;
-import org.alljoyn.bus.annotation.BusMethod;
-import org.alljoyn.bus.annotation.BusProperty;
-import org.alljoyn.bus.annotation.BusSignal;
-import org.alljoyn.bus.annotation.Secure;
-
 import java.lang.reflect.Method;
 import java.lang.reflect.Type;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Map.Entry;
+import java.util.TreeMap;
+
+import org.alljoyn.bus.annotation.AccessPermission;
+import org.alljoyn.bus.annotation.BusAnnotation;
+import org.alljoyn.bus.annotation.BusAnnotations;
+import org.alljoyn.bus.annotation.BusInterface;
+import org.alljoyn.bus.annotation.BusMethod;
+import org.alljoyn.bus.annotation.BusProperty;
+import org.alljoyn.bus.annotation.BusSignal;
+import org.alljoyn.bus.annotation.Secure;
 
 /**
  * InterfaceDescription represents a message bus interface.
@@ -47,19 +52,31 @@ class InterfaceDescription {
 
         public String name;
 
+        public TreeMap<String, String> annotations;
+
         public String signature;
 
         public Method get;
 
         public Method set;
 
-        public Property(String name, String signature) {
+        public Property(String name, String signature, TreeMap<String, String> annotations) {
             this.name = name;
             this.signature = signature;
+            this.annotations = annotations;
         }
     }
 
-    /** The native interface description handle. */
+    /**
+     * The native interface description handle.
+     *
+     * This differs from most of the native bindings code in that the underlying
+     * object points directly to the corresponding AllJoyn object without a JNI
+     * intermediary.  The underlying AlljJoyn object is actually managed there,
+     * so we have a pointer but have no responsibility for deleting it.  You
+     * will see a create() method, but that method gets the pointer, it doesn't
+     * allocate an object.
+     */
     private long handle;
 
     /** The members of this interface. */
@@ -74,14 +91,24 @@ class InterfaceDescription {
     }
 
     /** Allocate native resources. */
-    private native Status create(BusAttachment busAttachment, String name, boolean secure);
+    private native Status create(BusAttachment busAttachment, String name, boolean secure,
+            int numProps, int numMembers);
 
     /** Add a member to the native interface description. */
     private native Status addMember(int type, String name, String inputSig, String outSig,
-                                    int annotation);
+            int annotation,  String accessPerm);
+
+    /** Add an annotation to the specified interface member */
+    private native Status addMemberAnnotation(String member, String annotation, String value);
 
     /** Add a property to the native interface description. */
     private native Status addProperty(String name, String signature, int access);
+
+    /** Add an annotation to the specified interface property */
+    private native Status addPropertyAnnotation(String property, String annotation, String value);
+
+    /** Add an annotation to the interface */
+    private native Status addAnnotation(String annotation, String value);
 
     /** Activate the interface on the bus. */
     private native void activate();
@@ -118,10 +145,19 @@ class InterfaceDescription {
      * @param busAttachment the connection the interface is on
      * @param busInterface the interface
      */
-    public Status create(BusAttachment busAttachment, Class<?> busInterface) 
+    public Status create(BusAttachment busAttachment, Class<?> busInterface)
             throws AnnotationBusException {
+        Status status = getProperties(busInterface);
+        if (status != Status.OK) {
+            return status;
+        }
+        status = getMembers(busInterface);
+        if (status != Status.OK) {
+            return status;
+        }
         boolean secure = busInterface.getAnnotation(Secure.class) != null;
-        Status status = create(busAttachment, getName(busInterface), secure);
+        status = create(busAttachment, getName(busInterface), secure, properties.size(),
+                members.size());
         if (status != Status.OK) {
             return status;
         }
@@ -133,24 +169,46 @@ class InterfaceDescription {
         if (status != Status.OK) {
             return status;
         }
+
+        // now we need to add the DBus annotations for the interface;
+        // this must be done *before* calling create
+        BusAnnotations busAnnotations = busInterface.getAnnotation(BusAnnotations.class);
+        if (busAnnotations != null)
+        {
+            for (BusAnnotation annotation : busAnnotations.value()) {
+                addAnnotation(annotation.name(), annotation.value());
+            }
+        }
+
         activate();
         return Status.OK;
     }
 
-    private Status addProperties(Class<?> busInterface) throws AnnotationBusException {
+    private Status getProperties(Class<?> busInterface) throws AnnotationBusException {
         for (Method method : busInterface.getMethods()) {
             if (method.getAnnotation(BusProperty.class) != null) {
                 String name = getName(method);
                 Property property = properties.get(name);
+
+                BusAnnotations propertyAnnotations = method.getAnnotation(BusAnnotations.class);
+                TreeMap<String, String> annotations = new TreeMap<String, String>();
+                if (propertyAnnotations != null)
+                {
+                    for (BusAnnotation propertyAnnotation : propertyAnnotations.value()) {
+                        annotations.put(propertyAnnotation.name(), propertyAnnotation.value());
+                    }
+                }
+
                 if (property == null) {
-                    property = new Property(name, getPropertySig(method));
+                    property = new Property(name, getPropertySig(method), annotations);
                 } else if (!property.signature.equals(getPropertySig(method))) {
                     return Status.BAD_ANNOTATION;
                 }
+
                 if (method.getName().startsWith("get")) {
                     property.get = method;
                 } else if (method.getName().startsWith("set")
-                           && (method.getGenericReturnType().equals(void.class))) {
+                        && (method.getGenericReturnType().equals(void.class))) {
                     property.set = method;
                 } else {
                     return Status.BAD_ANNOTATION;
@@ -158,22 +216,45 @@ class InterfaceDescription {
                 properties.put(name, property);
             }
         }
+        return Status.OK;
+    }
+
+    private Status addProperties(Class<?> busInterface) throws AnnotationBusException {
         for (Property property : properties.values()) {
             int access = ((property.get != null) ? READ : 0) | ((property.set != null) ? WRITE : 0);
             Status status = addProperty(property.name, property.signature, access);
             if (status != Status.OK) {
                 return status;
             }
+
+            // loop through the map of properties and add them via native code
+            for(Entry<String, String> entry : property.annotations.entrySet()) {
+                addPropertyAnnotation(property.name, entry.getKey(), entry.getValue());
+            }
+        }
+        return Status.OK;
+    }
+
+    private Status getMembers(Class<?> busInterface) throws AnnotationBusException {
+        for (Method method : busInterface.getMethods()) {
+            if (method.getAnnotation(BusMethod.class) != null) {
+                members.add(method);
+            } else if (method.getAnnotation(BusSignal.class) != null) {
+                members.add(method);
+            }
         }
         return Status.OK;
     }
 
     private Status addMembers(Class<?> busInterface) throws AnnotationBusException {
-        for (Method method : busInterface.getMethods()) {
+        for (Method member : members) {
             int type = INVALID;
             int annotation = 0;
-            BusMethod m = method.getAnnotation(BusMethod.class);
-            BusSignal s = method.getAnnotation(BusSignal.class);
+            String accessPerm = null;
+            BusMethod m = member.getAnnotation(BusMethod.class);
+            BusSignal s = member.getAnnotation(BusSignal.class);
+            AccessPermission ap = member.getAnnotation(AccessPermission.class);
+
             if (m != null) {
                 type = METHOD_CALL;
                 annotation = m.annotation();
@@ -182,12 +263,25 @@ class InterfaceDescription {
                 annotation = s.annotation();
             }
             if (type != INVALID) {
-                Status status = addMember(type, getName(method), getInputSig(method),
-                                          getOutSig(method), annotation);
+                if(ap != null) {
+                    accessPerm = ap.value();
+                }
+
+                String memberName = getName(member);
+                Status status = addMember(type, memberName, getInputSig(member),
+                        getOutSig(member), annotation, accessPerm);
                 if (status != Status.OK) {
                     return status;
                 }
-                members.add(method);
+
+                // pull out the DBus annotations
+                BusAnnotations dbusAnnotations = member.getAnnotation(BusAnnotations.class);
+                if (dbusAnnotations != null)
+                {
+                    for (BusAnnotation busAnnotation : dbusAnnotations.value()) {
+                        addMemberAnnotation(memberName, busAnnotation.name(), busAnnotation.value());
+                    }
+                }
             }
         }
         return Status.OK;
@@ -202,7 +296,7 @@ class InterfaceDescription {
      * @param descs The returned interface descriptions.
      */
     public static Status create(BusAttachment busAttachment, Class<?>[] busInterfaces,
-                                List<InterfaceDescription> descs) throws AnnotationBusException {
+            List<InterfaceDescription> descs) throws AnnotationBusException {
         for (Class<?> intf : busInterfaces) {
             if ("org.freedesktop.DBus.Properties".equals(getName(intf))) {
                 /* The Properties interface is handled automatically by the underlying library. */
@@ -210,6 +304,7 @@ class InterfaceDescription {
             }
             if (intf.getAnnotation(BusInterface.class) != null) {
                 InterfaceDescription desc = new InterfaceDescription();
+
                 Status status = desc.create(busAttachment, intf);
                 if (status != Status.OK) {
                     return status;

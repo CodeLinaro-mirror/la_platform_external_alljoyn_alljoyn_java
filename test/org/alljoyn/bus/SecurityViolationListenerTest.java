@@ -42,11 +42,12 @@ public class SecurityViolationListenerTest extends TestCase {
     }
 
     public class BusAuthListener implements AuthListener {
-        public boolean requested(String mechanism, int count, String userName, 
+        public boolean requested(String mechanism, String authPeer, int count, String userName, 
                                  AuthRequest[] requests) {
             for (AuthRequest request : requests) {
                 if (request instanceof PasswordRequest) {
                     ((PasswordRequest) request).setPassword("123456".toCharArray());
+                } else if (request instanceof ExpirationRequest) {
                 } else {
                     return false;
                 }
@@ -54,7 +55,7 @@ public class SecurityViolationListenerTest extends TestCase {
             return true;
         }
 
-        public void completed(String mechanism, boolean authenticated) {}
+        public void completed(String mechanism, String authPeer, boolean authenticated) {}
     }
 
     public SecurityViolationListenerTest(String name) {
@@ -77,6 +78,7 @@ public class SecurityViolationListenerTest extends TestCase {
         assertEquals(Status.OK, bus.connect());
         ProxyBusObject proxyObj = bus.getProxyBusObject("org.alljoyn.bus.BusAttachmentTest",
                                                         "/secure", 
+                                                        BusAttachment.SESSION_ID_ANY,
                                                         new Class[] { SimpleInterface.class });
         proxy = proxyObj.getInterface(SimpleInterface.class);
     }
@@ -90,7 +92,7 @@ public class SecurityViolationListenerTest extends TestCase {
         assertEquals(DBusProxyObj.ReleaseNameResult.Released, 
                      control.ReleaseName("org.alljoyn.bus.BusAttachmentTest"));
         serviceBus.disconnect();
-        serviceBus.deregisterBusObject(service);
+        serviceBus.unregisterBusObject(service);
         serviceBus = null;
     }
 

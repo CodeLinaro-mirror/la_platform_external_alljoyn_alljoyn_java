@@ -20,8 +20,13 @@
 package org.alljoyn.bus.samples.properties_service;
 
 import org.alljoyn.bus.BusAttachment;
+import org.alljoyn.bus.BusListener;
 import org.alljoyn.bus.BusObject;
+import org.alljoyn.bus.Mutable;
+import org.alljoyn.bus.SessionOpts;
+import org.alljoyn.bus.SessionPortListener;
 import org.alljoyn.bus.Status;
+import org.alljoyn.bus.ifaces.DBusProxyObj;
 
 import android.app.Activity;
 import android.graphics.Color;
@@ -311,14 +316,15 @@ public class PropertiesService extends Activity {
      * For a detailed description of each part of the code shown in the BusHandler
      * class see the SimpleService sample code. 
      */
-    class BusHandler extends Handler {
+    class BusHandler extends Handler {         
         private static final String SERVICE_NAME = "org.alljoyn.bus.samples.properties";
+        private static final short CONTACT_PORT = 42;
         
         public static final int CONNECT = 1;
         public static final int DISCONNECT = 2;
         
-        private BusAttachment mBus;
-        
+        private BusAttachment mBus;      
+    
         public BusHandler(Looper looper) {
             super(looper);
         }
@@ -326,8 +332,14 @@ public class PropertiesService extends Activity {
         public void handleMessage(Message msg) {
             switch (msg.what) {
             case CONNECT: {
-                mBus = new BusAttachment(getClass().getName(), BusAttachment.RemoteMessage.Receive);
-
+            	org.alljoyn.bus.alljoyn.DaemonInit.PrepareDaemon(getApplicationContext());
+                mBus = new BusAttachment(getPackageName(), BusAttachment.RemoteMessage.Receive);
+                
+                mBus.registerBusListener(new BusListener());
+                
+                /*
+                 * Register the BusObject with the path "/testProperties"
+                 */
                 Status status = mBus.registerBusObject(mProperties, "/testProperties");
                 logStatus("BusAttachment.registerBusObject()", status);
                 if (status != Status.OK) {
@@ -335,17 +347,71 @@ public class PropertiesService extends Activity {
                     return;
                 }
 
-                
-                status = mBus.connect(SERVICE_NAME);
+                status = mBus.connect();
                 logStatus("BusAttachment.connect()", status);
                 if (status != Status.OK) {
                     finish();
                     return;
                 }
+
+                /*
+                 * Create a new session listening on the contact port of the chat service.
+                 */
+                Mutable.ShortValue contactPort = new Mutable.ShortValue(CONTACT_PORT);
+                
+                SessionOpts sessionOpts = new SessionOpts();
+                sessionOpts.traffic = SessionOpts.TRAFFIC_MESSAGES;
+                sessionOpts.isMultipoint = false;
+                sessionOpts.proximity = SessionOpts.PROXIMITY_ANY;
+                sessionOpts.transports = SessionOpts.TRANSPORT_ANY;
+
+                status = mBus.bindSessionPort(contactPort, sessionOpts, new SessionPortListener() {
+                    @Override
+                    public boolean acceptSessionJoiner(short sessionPort, String joiner, SessionOpts sessionOpts) {
+                        if (sessionPort == CONTACT_PORT) {
+                            return true;
+                        } else {
+                            return false;
+                        }
+                    }
+                });
+                logStatus(String.format("BusAttachment.bindSessionPort(%d, %s)",
+                                         contactPort.value, sessionOpts.toString()), status);
+                if (status != Status.OK) {
+                    finish();
+                    return;
+                }
+                
+                /*
+                 * request a well-known name from the bus
+                 */                
+                int flag = BusAttachment.ALLJOYN_REQUESTNAME_FLAG_REPLACE_EXISTING | BusAttachment.ALLJOYN_REQUESTNAME_FLAG_DO_NOT_QUEUE;
+                
+                status = mBus.requestName(SERVICE_NAME, flag);
+                logStatus(String.format("BusAttachment.requestName(%s, 0x%08x)", SERVICE_NAME, flag), status);
+                if (status == Status.OK) {
+                	/*
+                	 * If we successfully obtain a well-known name from the bus 
+                	 * advertise the same well-known name
+                	 */
+                	status = mBus.advertiseName(SERVICE_NAME, SessionOpts.TRANSPORT_ANY);
+                    logStatus("BusAttachement.advertiseName()", status);
+                    if (status != Status.OK) {
+                    	 /*
+                         * If we are unable to advertise the name, release
+                         * the name from the local bus.
+                         */
+                        status = mBus.releaseName(SERVICE_NAME);
+                        logStatus(String.format("BusAttachment.releaseName(%s)", SERVICE_NAME), status);
+                    	finish();
+                    	return;
+                    }
+                }
+                
                 break;
             }
             case DISCONNECT: {
-                mBus.deregisterBusObject(mProperties);
+                mBus.unregisterBusObject(mProperties);
                 mBus.disconnect();
                 mBusHandler.getLooper().quit();
                 break;

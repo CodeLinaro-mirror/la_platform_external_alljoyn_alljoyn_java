@@ -95,6 +95,7 @@ public class MultipleReturnValuesTest extends TestCase {
         
         ProxyBusObject remoteObj = bus.getProxyBusObject("org.alljoyn.bus.MultipleReturnValuesTest",
                                                          "/service",
+                                                         BusAttachment.SESSION_ID_ANY,
                                                          new Class[] { MultipleReturnValuesInterface.class });
         MultipleReturnValuesInterface proxy = remoteObj.getInterface(MultipleReturnValuesInterface.class);
         MultipleReturnValuesInterface.Values ret = proxy.Method();
@@ -115,6 +116,6 @@ public class MultipleReturnValuesTest extends TestCase {
         vf.x = 12;
         assertEquals(vf, ret.f);
 
-        bus.deregisterBusObject(service);
+        bus.unregisterBusObject(service);
     }
 }

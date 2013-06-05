@@ -21,12 +21,16 @@ package org.alljoyn.bus.samples.contacts_client;
 
 import org.alljoyn.bus.BusAttachment;
 import org.alljoyn.bus.BusException;
-import org.alljoyn.bus.FindNameListener;
+import org.alljoyn.bus.BusListener;
+import org.alljoyn.bus.Mutable;
 import org.alljoyn.bus.ProxyBusObject;
+import org.alljoyn.bus.SessionListener;
+import org.alljoyn.bus.SessionOpts;
 import org.alljoyn.bus.Status;
 
 import android.app.Activity;
 import android.app.Dialog;
+import android.app.ProgressDialog;
 import android.content.res.Resources;
 import android.os.Bundle;
 import android.os.Handler;
@@ -57,12 +61,13 @@ public class ContactsClient extends Activity {
         System.loadLibrary("alljoyn_java");
     }
 
-
     private static final int DIALOG_CONTACT = 1;
     
     private static final int MESSAGE_DISPLAY_ALL_CONTACTS = 1;
     private static final int MESSAGE_DISPLAY_CONTACT = 2;
     private static final int MESSAGE_POST_TOAST = 3;
+    private static final int MESSAGE_START_PROGRESS_DIALOG = 4;
+    private static final int MESSAGE_STOP_PROGRESS_DIALOG = 5;
 
     private static final String TAG = "ContactsClient";
     
@@ -78,17 +83,22 @@ public class ContactsClient extends Activity {
     int mSingleUserId;
 
     BusHandler mBusHandler;
+    private ProgressDialog mDialog;
     
-    /** Handler */
     private Handler mHandler = new Handler() {
         @Override
         public void handleMessage(Message msg) {
             switch (msg.what) {
             case MESSAGE_DISPLAY_ALL_CONTACTS: 
                 mContactNames = (NameId[]) msg.obj;
-                //make sure the Contacts list is clear of any old information before filling the list.
+                /*
+                 * Make sure the Contacts list is clear of any old information before filling the list.
+                 */
                 mContactsListAdapter.clear();
-                //change the name of the button from "Get Contacts List" to "Update Contacts List"
+                
+                /*
+                 * Change the name of the button from "Get Contacts List" to "Update Contacts List"
+                 */
                 mGetContactsBtn.setText(getString(R.string.update_contacts));
                 for (int i = 0; i < mContactNames.length; i++) {
                     mContactsListAdapter.add(mContactNames[i].displayName);
@@ -101,6 +111,16 @@ public class ContactsClient extends Activity {
             case MESSAGE_POST_TOAST:
                 Toast.makeText(getApplicationContext(), (String) msg.obj, Toast.LENGTH_LONG).show();
                 break;
+            case MESSAGE_START_PROGRESS_DIALOG:
+                mDialog = ProgressDialog.show(ContactsClient.this, 
+                                              "", 
+                                              "Finding Contacts Service.\nPlease wait...", 
+                                              true,
+                                              true);
+                break;
+            case MESSAGE_STOP_PROGRESS_DIALOG:
+                mDialog.dismiss();
+                break;                
             default:
                 break;
             }
@@ -124,13 +144,11 @@ public class ContactsClient extends Activity {
 
         mAddressEntry = new Contact();
 
-        /* Make all AllJoyn calls through a separate handler thread to prevent blocking the UI. */
         HandlerThread busThread = new HandlerThread("BusHandler");
         busThread.start();
         mBusHandler = new BusHandler(busThread.getLooper());
-
-        /* Connect to an AllJoyn object. */
         mBusHandler.sendEmptyMessage(BusHandler.CONNECT);
+        mHandler.sendEmptyMessage(MESSAGE_START_PROGRESS_DIALOG);
     }
     
     @Override
@@ -143,7 +161,6 @@ public class ContactsClient extends Activity {
     
     @Override
 	public boolean onOptionsItemSelected(MenuItem item) {
-	    // Handle item selection
 	    switch (item.getItemId()) {
 	    case R.id.quit:
 	    	finish();
@@ -152,9 +169,7 @@ public class ContactsClient extends Activity {
 	        return super.onOptionsItemSelected(item);
 	    }
 	}
-
     
-    /** Called when the activity is exited. */
     @Override
     protected void onDestroy() {
         super.onDestroy();
@@ -162,10 +177,10 @@ public class ContactsClient extends Activity {
     }
 
     /**
-     * Implementation of the OnClickListener attached to the
-     * "Get Contacts List"/"Update Contacts List"  button.
-     * when clicked this will fill the mcontactsListAdapter with an alphabetized
-     * list of all the contacts on the phone.
+     * Implementation of the OnClickListener attached to the "Get Contacts List"
+     * "Update Contacts List"  button.  When clicked this will fill the 
+     * mcontactsListAdapter with an alphabetized list of all the contacts on
+     * the phone.
      */
     private class GetContactsListener implements View.OnClickListener {
         public void onClick(View v) {
@@ -173,17 +188,13 @@ public class ContactsClient extends Activity {
         }
     }
 
-
-
     /**
-     * Implementation of the OnItemClickListener for any item in the contacts list
-     * The listener will use the the string from the list and use that name to lookup
-     * an individual contact based on that name.
+     * Implementation of the OnItemClickListener for any item in the contacts
+     * list.  The listener will use the the string from the list and use that
+     * name to lookup an individual contact based on that name.
      */
     private class GetContactInformation implements AdapterView.OnItemClickListener {
-        
-        public void onItemClick(AdapterView<?> parent, View view, int position,
-                                long id) {
+        public void onItemClick(AdapterView<?> parent, View view, int position, long id) {
             Message msg = mBusHandler.obtainMessage(BusHandler.GET_CONTACT, mContactNames[position]);
             mBusHandler.sendMessage(msg);
         }
@@ -218,29 +229,41 @@ public class ContactsClient extends Activity {
          * is known about the contact. 
          */
         case DIALOG_CONTACT: {
-            //individual dialog elements
-            int PHONE_TABLE_OFFSET = 2; //two columns before the phone numbers start
+            /*
+             * Individual dialog elements
+             */
+            int PHONE_TABLE_OFFSET = 2; /* two columns before the phone numbers start */
             int EMAIL_TABLE_OFFSET = 1 + PHONE_TABLE_OFFSET + mAddressEntry.phone.length;
 
-            //reset the dialog to a known starting point
+            /*
+             * Reset the dialog to a known starting point
+             */
             dialog.setContentView(R.layout.contact);
             dialog.setTitle(getString(R.string.contact_dialog_title));
 
-            // add the contact Name to the top of the table
+            /*
+             * Add the contact Name to the top of the table
+             */
             TextView contactName = (TextView) dialog.findViewById(R.id.contact_name);
             contactName.setText(mAddressEntry.name);
 
-            //get the table layout so items can be added to it.
+            /*
+             * Get the table layout so items can be added to it.
+             */
             TableLayout contactTable = (TableLayout) dialog.findViewById(R.id.contact_table);
 
-            //add a phone number entry to the dialog displayed on screen for each phone number.
+            /*
+             * Add a phone number entry to the dialog displayed on screen for each phone number.
+             */
             if (mAddressEntry.phone.length > 0) {
                 for (int i = 0; i < mAddressEntry.phone.length; i++) {
                     insertPhoneToTable(contactTable, mAddressEntry.phone[i], i + PHONE_TABLE_OFFSET);
                 }
             }
 
-            //add an email number entry to the dialog displayed on screen for each email address.
+            /*
+             * Add an email number entry to the dialog displayed on screen for each email address.
+             */
             if (mAddressEntry.email.length > 0) {
                 for (int i = 0; i < mAddressEntry.email.length; i++) {
                     insertEmailToTable(contactTable, mAddressEntry.email[i], i + EMAIL_TABLE_OFFSET);
@@ -252,13 +275,18 @@ public class ContactsClient extends Activity {
             break;
         }
     }
-    // Insert a phone number into the table at the indicated position
+    
+    /**
+     * Insert a phone number into the table at the indicated position
+     */
     private void insertPhoneToTable(TableLayout table, Contact.Phone phone, int position) {
         TableRow tr = new TableRow(getApplicationContext());
         TextView type = new TextView(getApplicationContext());
         type.setLayoutParams(new TableRow.LayoutParams(1));
-        // if the phone type has a custom label use that label other wise pull the type from
-        // the phone_types string array.
+        /*
+         * If the phone type has a custom label use that label other wise pull
+         * the type from the phone_types string array.
+         */
         if (phone.type == ContactsContract.CommonDataKinds.Phone.TYPE_CUSTOM) {
             type.setText(phone.label);
         } else {
@@ -275,13 +303,17 @@ public class ContactsClient extends Activity {
         table.addView(tr, position);
     }
 
-    // Insert an email address into the table at the indicated position
+    /*
+     * Insert an email address into the table at the indicated position
+     */
     private void insertEmailToTable(TableLayout table, Contact.Email email, int position) {
         TableRow tr = new TableRow(getApplicationContext());
         TextView type = new TextView(getApplicationContext());
         type.setLayoutParams(new TableRow.LayoutParams(1));
-        // if the email type has a custom label use that label other wise pull the type from
-        // the email_types string array.
+        /* 
+         * if the email type has a custom label use that label other wise pull
+         * the type from the email_types string array.
+         */
         if (email.type == ContactsContract.CommonDataKinds.Email.TYPE_CUSTOM) {
             type.setText(email.label);
         } else {
@@ -303,80 +335,110 @@ public class ContactsClient extends Activity {
      * to connect this code to the Bus
      */
     class BusHandler extends Handler {
-       
         private static final String SERVICE_NAME = "org.alljoyn.bus.addressbook";
+        private static final short CONTACT_PORT = 42;
         
         public static final int CONNECT = 1;
         public static final int DISCONNECT = 2;
         public static final int GET_CONTACT = 3;
         public static final int GET_ALL_CONTACT_NAMES = 4;
+        public static final int JOIN_SESSION = 5;
         
         private BusAttachment mBus;
         private ProxyBusObject mProxyObj;
         private AddressBookInterface mAddressBookInterface;
         
+        private int     mSessionId;
+        private boolean mIsConnected;
+        private boolean mIsStoppingDiscovery;
+        
         public BusHandler(Looper looper) {
             super(looper);
+            mIsConnected = false;
+            mIsStoppingDiscovery = false;
         }
         
         @Override
         public void handleMessage(Message msg) {
             switch(msg.what) {
             case CONNECT: {
-                // Create a bus connection
-                mBus = new BusAttachment(getClass().getName(), BusAttachment.RemoteMessage.Receive);
+            	org.alljoyn.bus.alljoyn.DaemonInit.PrepareDaemon(getApplicationContext());
+                mBus = new BusAttachment(getPackageName(), BusAttachment.RemoteMessage.Receive);
+                
+                mBus.registerBusListener(new BusListener() {
+                    @Override
+                    public void foundAdvertisedName(String name, short transport, String namePrefix) {
+                    	logInfo(String.format("MyBusListener.foundAdvertisedName(%s, 0x%04x, %s)", name, transport, namePrefix));
+                    	/*
+                         * This client will only join the first service that it sees advertising
+                         * the indicated well-known name.  If the program is already a member of 
+                         * a session (i.e. connected to a service) we will not attempt to join 
+                         * another session.
+                         * It is possible to join multiple session however joining multiple 
+                         * sessions is not shown in this sample. 
+                         */
+                    	if (! mIsConnected){
+                    	    Message msg = obtainMessage(JOIN_SESSION, name);
+                    	    sendMessage(msg);
+                    	}
+                    }
+                });
 
-                // Connect the bus
                 Status status = mBus.connect();
                 logStatus("BusAttachment.connect()", status);
-                if (Status.OK != status) {
-                    finish();
-                    return;
-                }
-
-                // Get a remote object
-                mProxyObj = mBus.getProxyBusObject(SERVICE_NAME, "/addressbook",
-                                                   new Class[] { AddressBookInterface.class });
-                mAddressBookInterface = mProxyObj.getInterface(AddressBookInterface.class);
-
-                status = mBus.findName(SERVICE_NAME, new FindNameListener() {
-                    public void foundName(String name, String guid, String namePrefix, 
-                                          String busAddress) {
-
-                        Status status = mProxyObj.connect(busAddress);
-                        logStatus("ProxyBusObject.connect()", status);
-                        if (status != Status.OK) {
-                            finish();
-                            return;
-                        }
-                        
-                        // We're only looking for one instance, so stop looking for the name. 
-                        mBus.cancelFindName(SERVICE_NAME);
-                        logStatus("BusAttachment.cancelFindName()", status);
-                        if (status != Status.OK) {
-                            finish();
-                            return;
-                        }
-                    }
-
-                    public void lostAdvertisedName(String name, String guid, String namePrefix, String busAddr) { }
-                });
-                logStatus("BusAttachment.findName()", status);
-                if (status != Status.OK) {
-                    finish();
-                    return;
-                } 
+                
+                status = mBus.findAdvertisedName(SERVICE_NAME);
+                logStatus(String.format("BusAttachement.findAdvertisedName(%s)", SERVICE_NAME), status);
                 break;
             }
+            case JOIN_SESSION: {
+                if (mIsStoppingDiscovery) {
+                    break;
+                }
+
+                short contactPort = CONTACT_PORT;
+                SessionOpts sessionOpts = new SessionOpts();
+                Mutable.IntegerValue sessionId = new Mutable.IntegerValue();
+
+                Status status = mBus.joinSession((String) msg.obj, contactPort, sessionId, sessionOpts, new SessionListener(){
+                    @Override
+                    public void sessionLost(int sessionId) {
+                        mIsConnected = false;
+                        logInfo(String.format("MyBusListener.sessionLost(%d)", sessionId));
+                        mHandler.sendEmptyMessage(MESSAGE_START_PROGRESS_DIALOG);
+                    }
+                });
+                logStatus("BusAttachment.joinSession()", status);
+
+                if (status == Status.OK) {
+                	mProxyObj = mBus.getProxyBusObject(SERVICE_NAME, "/addressbook", sessionId.value,
+                				                       new Class[] { AddressBookInterface.class });
+                   	mAddressBookInterface = mProxyObj.getInterface(AddressBookInterface.class);
+                	mSessionId = sessionId.value;
+                	mIsConnected = true;
+                	mHandler.sendEmptyMessage(MESSAGE_STOP_PROGRESS_DIALOG);
+                }
+                break;
+            }
+
             case DISCONNECT: {
-                mProxyObj.disconnect();
+                mIsStoppingDiscovery = true;
+                if (mIsConnected) {
+                    Status status = mBus.leaveSession(mSessionId);
+                    logStatus("BusAttachment.leaveSession()", status);
+                }
                 mBus.disconnect();
                 getLooper().quit();
                 break;
+
+
             }
             // Call AddressBookInterface.getContact method and send the result to the UI handler.
             case GET_CONTACT: {
-                try {
+                if (mAddressBookInterface == null) {
+                	break;
+                }
+            	try {
                     NameId nameId = (NameId)msg.obj;
                     Contact reply = mAddressBookInterface.getContact(nameId.displayName, nameId.userId);
                     Message replyMsg = mHandler.obtainMessage(MESSAGE_DISPLAY_CONTACT, reply);
@@ -403,7 +465,6 @@ public class ContactsClient extends Activity {
         }
     }
         
-        
     private void logStatus(String msg, Status status) {
         String log = String.format("%s: %s", msg, status);
         if (status == Status.OK) {
@@ -420,5 +481,9 @@ public class ContactsClient extends Activity {
         Message toastMsg = mHandler.obtainMessage(MESSAGE_POST_TOAST, log);
         mHandler.sendMessage(toastMsg);
         Log.e(TAG, log, ex);
+    }
+    
+    private void logInfo(String msg) {
+        Log.i(TAG, msg);
     }
 }

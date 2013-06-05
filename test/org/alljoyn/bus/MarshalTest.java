@@ -1077,8 +1077,9 @@ public class MarshalTest extends TestCase {
         assertEquals(DBusProxyObj.RequestNameResult.PrimaryOwner, res);
 
         Class[] ifaces = { InferredTypesInterface.class, AnnotatedTypesInterface.class };
-        remoteObj = bus.getProxyBusObject("org.alljoyn.bus.MarshalTest", "/testobject", ifaces);
-        remoteNullReturnsObj = bus.getProxyBusObject("org.alljoyn.bus.MarshalTest", "/testnullobject", ifaces);
+        remoteObj = bus.getProxyBusObject("org.alljoyn.bus.MarshalTest", "/testobject", BusAttachment.SESSION_ID_ANY, ifaces);
+        remoteNullReturnsObj = bus.getProxyBusObject("org.alljoyn.bus.MarshalTest", "/testnullobject", 
+                                                     BusAttachment.SESSION_ID_ANY, ifaces);
     }
 
     public void tearDown() throws Exception {
@@ -1089,10 +1090,10 @@ public class MarshalTest extends TestCase {
         DBusProxyObj.ReleaseNameResult res = control.ReleaseName("org.alljoyn.bus.MarshalTest");
         assertEquals(DBusProxyObj.ReleaseNameResult.Released, res);
 
-        bus.deregisterBusObject(nullService);
+        bus.unregisterBusObject(nullService);
         nullService = null;
 
-        bus.deregisterBusObject(service);
+        bus.unregisterBusObject(service);
         service = null;
 
         bus.disconnect();
@@ -1638,6 +1639,15 @@ public class MarshalTest extends TestCase {
                      proxy.Variant(v).getObject(AnnotatedTypesInterface.InnerStruct.class));
         v = new Variant(new Variant(new String("thirteen")), "v");
         assertEquals(v.getObject(Variant.class), proxy.Variant(v).getObject(Variant.class));
+
+    }
+
+    public void testAnnotatedDictionaryTypes() throws Exception {
+        AnnotatedTypesInterface proxy = remoteObj.getInterface(AnnotatedTypesInterface.class);
+
+        TreeMap<String, String> ae = new TreeMap<String, String>();
+        ae.put("fourteen", "fifteen");
+        ae.put("sixteen", "seventeen");
 
         /* Dictionary types */
         TreeMap<Short, Map<String, String>> aenaess = new TreeMap<Short, Map<String, String>>();
@@ -2293,22 +2303,21 @@ public class MarshalTest extends TestCase {
         proxy.setDictionarySS(aess);
     }
 
-    // TODO Android has a problem with the anonymous inner classes here so this test doesn't pass
+    private class AessTypeReference extends VariantTypeReference<Map<String, String>> {};
+
     public void testVariantTypeReference() throws Exception {
-        if (!isAndroid) // Android device always fails this test
-        {
         TreeMap<String, String> ae = new TreeMap<String, String>();
 
         AnnotatedTypesInterface annotated = remoteObj.getInterface(AnnotatedTypesInterface.class);
         Variant v = new Variant(ae, "a{ss}");
-        assertEquals(v.getObject(new VariantTypeReference<Map<String,String>>() {}),
-                     annotated.Variant(v).getObject(new VariantTypeReference<Map<String, String>>() {}));
+        AessTypeReference aessTypeReference = new AessTypeReference();
+        assertEquals(v.getObject(aessTypeReference),
+                     annotated.Variant(v).getObject(aessTypeReference));
 
         InferredTypesInterface inferred = remoteObj.getInterface(InferredTypesInterface.class);
         v = new Variant(ae, "a{ss}");
-        assertEquals(v.getObject(new VariantTypeReference<Map<String, String>>() {}),
-                     inferred.Variant(v).getObject(new VariantTypeReference<Map<String, String>>() {}));
-        }
+        assertEquals(v.getObject(aessTypeReference),
+                     inferred.Variant(v).getObject(aessTypeReference));
     }
 
     public void testEnums() throws Exception {
@@ -2342,8 +2351,8 @@ public class MarshalTest extends TestCase {
         {
             InferredTypesInterface proxy = remoteObj.getInterface(InferredTypesInterface.class);
 
-            // There exists a hard-coded limit of k bytes in an array
-            int k = 67108864;
+            // There exists a hard-coded limit of 128k bytes in an array
+            int k = 131072;
 
             byte[] ay = new byte[k];
             assertArrayEquals(ay, proxy.ByteArray(ay));
@@ -2363,18 +2372,18 @@ public class MarshalTest extends TestCase {
         {
             InferredTypesInterface proxy = remoteObj.getInterface(InferredTypesInterface.class);
 
-            // There exists a hard-coded limit of k bytes in an array
-            int k = 67108864;
-
+            // There exists a soft limit of 128k-132k bytes in a total message
+            int k = 131072;
+            
             InferredTypesInterface.TwoByteArrays rayay = new InferredTypesInterface.TwoByteArrays();
             rayay.ay0 = new byte[k];
             rayay.ay1 = new byte[k];
-
+            
             boolean thrown = false;
             try {
-              proxy.TwoByteArrays(rayay);
+                proxy.TwoByteArrays(rayay);
             } catch (BusException ex) {
-            thrown = true;
+                thrown = true;
             }
             assertEquals(true, thrown);
         }

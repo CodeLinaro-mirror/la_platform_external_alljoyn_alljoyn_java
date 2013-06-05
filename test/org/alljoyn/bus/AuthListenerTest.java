@@ -25,6 +25,7 @@ import org.alljoyn.bus.ifaces.DBusProxyObj;
 
 import java.io.ByteArrayInputStream;
 import java.io.BufferedInputStream;
+import java.lang.ref.WeakReference;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
 import java.security.cert.CertPath;
@@ -53,7 +54,9 @@ public class AuthListenerTest extends TestCase {
     }
 
     private BusAttachment bus;
+    private WeakReference busRef = new WeakReference<BusAttachment>(bus);
     private BusAttachment serviceBus;
+    private WeakReference serviceBusRef = new WeakReference<BusAttachment>(serviceBus);
     private SecureService service;
     private SecureInterface proxy;
     private InsecureInterface insecureProxy;
@@ -171,10 +174,14 @@ public class AuthListenerTest extends TestCase {
             authRequests = new ArrayList<AuthRequest>();
         }
 
-        public boolean requested(String mechanism, int count, String userName, 
+        public boolean requested(String mechanism, String authPeer, int count, String userName, 
                                  AuthRequest[] requests) {
             /* Bail out if we get stuck in a loop. */
             assertTrue(count < 10);
+
+            boolean succeeded = true;
+            boolean expirationRequested = false;
+            boolean verifyRequested = false;
 
             this.mechanism = mechanism;
             for (AuthRequest request : requests) {
@@ -228,14 +235,26 @@ public class AuthListenerTest extends TestCase {
                     }
                 } else if (request instanceof VerifyRequest) {
                     assertEquals("", userName);
+                    verifyRequested = true;
+                } else if (request instanceof ExpirationRequest) {
+                    expirationRequested = true;
+                    ((ExpirationRequest) request).setExpiration(60 * 60 * 24 * 356); /* 1 year */
                 } else {
-                    return false;
+                    succeeded = false;
+                    break;
                 }
             }
-            return true;
+            
+            /*
+             * If verify is not requested then the expiration should have been requested,
+             * and vice-versa.
+             */
+            assertTrue(verifyRequested != expirationRequested);
+
+            return succeeded;
         }
 
-        public void completed(String mechanism, boolean authenticated) {
+        public void completed(String mechanism, String authPeer, boolean authenticated) {
             ++completed;
         }
     }
@@ -246,9 +265,9 @@ public class AuthListenerTest extends TestCase {
             super(name);
         }
 
-        public boolean requested(String mechanism, int count, String userName, 
+        public boolean requested(String mechanism, String authPeer, int count, String userName, 
                                  AuthRequest[] requests) {
-            boolean result = super.requested(mechanism, count, userName, requests);
+            boolean result = super.requested(mechanism, authPeer, count, userName, requests);
             setUserName = false;
             return result;
         }        
@@ -261,9 +280,9 @@ public class AuthListenerTest extends TestCase {
             password = "654321".toCharArray();
         }
 
-        public boolean requested(String mechanism, int count, String userName, 
+        public boolean requested(String mechanism, String authPeer, int count, String userName, 
                                  AuthRequest[] requests) {
-            boolean result = super.requested(mechanism, count, userName, requests);
+            boolean result = super.requested(mechanism, authPeer, count, userName, requests);
             password = "123456".toCharArray();
             return result;
         }        
@@ -275,7 +294,7 @@ public class AuthListenerTest extends TestCase {
             super(name);
         }
 
-        public boolean requested(String mechanism, int count, String userName, 
+        public boolean requested(String mechanism, String authPeer, int count, String userName, 
                                  AuthRequest[] requests) {
             /* Bail out if we get stuck in a loop. */
             assertTrue(count < 10);
@@ -301,9 +320,9 @@ public class AuthListenerTest extends TestCase {
             userName = "notUser";
         }
 
-        public boolean requested(String mechanism, int count, String userName, 
+        public boolean requested(String mechanism, String authPeer, int count, String userName, 
                                  AuthRequest[] requests) {
-            boolean result = super.requested(mechanism, count, userName, requests);
+            boolean result = super.requested(mechanism, authPeer, count, userName, requests);
             this.userName = "userName";
             return result;
         }        
@@ -316,13 +335,13 @@ public class AuthListenerTest extends TestCase {
             password = "654321".toCharArray();
         }
 
-        public boolean requested(String mechanism, int count, String userName, 
+        public boolean requested(String mechanism, String authPeer, int count, String userName, 
                                  AuthRequest[] requests) {
             /* Bail out if we get stuck in a loop. */
             assertTrue(count < 10);
 
             if (count <= abortCount) {
-                return super.requested(mechanism, count, userName, requests);
+                return super.requested(mechanism, authPeer, count, userName, requests);
             } else {
                 for (AuthRequest request : requests) {
                     if (request instanceof VerifyRequest) {
@@ -343,7 +362,7 @@ public class AuthListenerTest extends TestCase {
             super(name);
         }
 
-        public boolean requested(String mechanism, int count, String userName, 
+        public boolean requested(String mechanism, String authPeer, int count, String userName, 
                                  AuthRequest[] requests) {
             /* Bail out if we get stuck in a loop. */
             assertTrue(count < 10);
@@ -358,7 +377,7 @@ public class AuthListenerTest extends TestCase {
             }
 
             if (count <= abortCount) {
-                return super.requested(mechanism, count, userName, requests);
+                return super.requested(mechanism, authPeer, count, userName, requests);
             } else {
                 for (AuthRequest request : requests) {
                     if (request instanceof VerifyRequest) {
@@ -407,7 +426,7 @@ public class AuthListenerTest extends TestCase {
             trustAnchors.add(new TrustAnchor((X509Certificate) factory.generateCertificate(in), null));
         }
 
-        public boolean requested(String mechanism, int count, String userName, 
+        public boolean requested(String mechanism, String authPeer, int count, String userName, 
                                  AuthRequest[] requests) {
             for (AuthRequest request : requests) {
                 if (request instanceof CertificateRequest) {
@@ -444,6 +463,8 @@ public class AuthListenerTest extends TestCase {
                         validator.validate(path, params);
                         verified = subject;
                     } catch (Exception ex) {
+                        //System.out.println(subject + " >>>> "  + ex.getMessage());
+                        //ex.printStackTrace();
                         rejected = subject;
                         return false;
                     }
@@ -452,7 +473,7 @@ public class AuthListenerTest extends TestCase {
             return true;
         }
 
-        public void completed(String mechanism, boolean authenticated) {}
+        public void completed(String mechanism, String authPeer, boolean authenticated) {}
     }
 
     public AuthListenerTest(String name) {
@@ -482,15 +503,18 @@ public class AuthListenerTest extends TestCase {
         assertEquals(Status.OK, bus.connect());
         ProxyBusObject proxyObj = bus.getProxyBusObject("org.alljoyn.bus.BusAttachmentTest",
                                                         "/secure", 
+                                                        BusAttachment.SESSION_ID_ANY,
                                                         new Class[] { SecureInterface.class, InsecureInterface.class });
         proxy = proxyObj.getInterface(SecureInterface.class);
         insecureProxy = proxyObj.getInterface(InsecureInterface.class);
         abortCount = 3;
     }
-
-    public void tearDown() throws Exception {
+    
+    public void partTearDown() throws Exception {
         logonEntry = null;
         proxy = null;
+        insecureProxy = null;
+        
         bus.disconnect();
         bus = null;
 
@@ -498,8 +522,24 @@ public class AuthListenerTest extends TestCase {
         assertEquals(DBusProxyObj.ReleaseNameResult.Released, 
                      control.ReleaseName("org.alljoyn.bus.BusAttachmentTest"));
         serviceBus.disconnect();
-        serviceBus.deregisterBusObject(service);
+        serviceBus.unregisterBusObject(service);
+
         serviceBus = null;
+        /*
+         * Each BusAttachment is a very heavy object that creates many file 
+         * descripters for each BusAttachment.  This will force Java's Garbage
+         * collector to remove the BusAttachments 'bus' and 'serviceBus' before 
+         * continuing on to the next test.
+         */
+        do{
+            System.gc();
+            Thread.sleep(5);
+        } while (busRef.get() != null && serviceBusRef.get() != null);
+    }
+    public void tearDown() throws Exception {
+        partTearDown();
+        keyStoreListener = null;
+        serviceKeyStoreListener = null;
     }
     
     public void doPing(String mechanism) throws Exception {
@@ -725,7 +765,7 @@ public class AuthListenerTest extends TestCase {
         authListener = new BusAuthListener("client");
         authListener.x509cert.clear();
         doPing("ALLJOYN_RSA_KEYX");
-        tearDown();
+        partTearDown();
 
         /* Now test the auth request */
         setUp(serviceKeyStoreListener, keyStoreListener);
@@ -748,7 +788,7 @@ public class AuthListenerTest extends TestCase {
         serviceAuthListener.x509cert.clear();
         authListener = new BusAuthListener("client");
         doPing("ALLJOYN_RSA_KEYX");
-        tearDown();
+        partTearDown();
 
         /* Now test the auth request */
         setUp(serviceKeyStoreListener, keyStoreListener);
@@ -764,7 +804,7 @@ public class AuthListenerTest extends TestCase {
         serviceAuthListener.privKey.clear();
         authListener = new BusAuthListener("client");
         doPing("ALLJOYN_RSA_KEYX");
-        tearDown();
+        partTearDown();
 
         /* Now re-authenticate and supply only password - mechanism should not ask for password twice. */
         setUp(serviceKeyStoreListener, keyStoreListener);
@@ -780,7 +820,7 @@ public class AuthListenerTest extends TestCase {
         serviceAuthListener.x509cert.clear();
         authListener = new BusAuthListener("client");
         doPing("ALLJOYN_RSA_KEYX");
-        tearDown();
+        partTearDown();
 
         /* Now re-authenticate and supply only private key and password. */
         setUp(serviceKeyStoreListener, keyStoreListener);
@@ -877,6 +917,7 @@ public class AuthListenerTest extends TestCase {
         assertEquals(Status.OK, bus.registerAuthListener("ALLJOYN_SRP_KEYX", authListener));
         ProxyBusObject proxyObj = bus.getProxyBusObject("unknown.name",
                                                         "/secure", 
+                                                        BusAttachment.SESSION_ID_ANY,
                                                         new Class[] { SecureInterface.class });
         proxy = proxyObj.getInterface(SecureInterface.class);
         boolean thrown = false;
@@ -891,104 +932,123 @@ public class AuthListenerTest extends TestCase {
     public void testRsaVerify() throws Exception {
         RsaAuthListener serviceAuthListener = new RsaAuthListener(
             /* certificate */
-            "-----BEGIN CERTIFICATE-----\n" +
-            "MIIC5DCCAk2gAwIBAgIBAzANBgkqhkiG9w0BAQUFADBVMQswCQYDVQQGEwJBVTET\n" +
-            "MBEGA1UECBMKU29tZS1TdGF0ZTEhMB8GA1UEChMYSW50ZXJuZXQgV2lkZ2l0cyBQ\n" +
-            "dHkgTHRkMQ4wDAYDVQQDEwV1c2VyMTAeFw0xMDA5MDEyMTEyMDhaFw0xMTA5MDEy\n" +
-            "MTEyMDhaMFUxCzAJBgNVBAYTAkFVMRMwEQYDVQQIEwpTb21lLVN0YXRlMSEwHwYD\n" +
-            "VQQKExhJbnRlcm5ldCBXaWRnaXRzIFB0eSBMdGQxDjAMBgNVBAMTBXVzZXIyMIGf\n" +
-            "MA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQC2ZX0M5+WzWHm2DDyEjzFwOZ/Pkch9\n" +
-            "P0lWtQYTKG6nS6pdGfJPmxrjk/AW4gA8UpsIhqzBznHcM1gUmDjca+/XBulBM9ww\n" +
-            "83xFRl+wzPLvQpU0E4WJQMvB+rzWZSwmv8VlxJ43WXHi1CEHfbxxqSKlQl63h4Ew\n" +
-            "T8709RbEYN/9YQIDAQABo4HDMIHAMAkGA1UdEwQCMAAwLAYJYIZIAYb4QgENBB8W\n" +
-            "HU9wZW5TU0wgR2VuZXJhdGVkIENlcnRpZmljYXRlMB0GA1UdDgQWBBSkfYB0Nx2J\n" +
-            "OoxbIzl3Fnfgn3Mn5jBmBgNVHSMEXzBdoVikVjBUMQswCQYDVQQGEwJBVTETMBEG\n" +
-            "A1UECBMKU29tZS1TdGF0ZTEhMB8GA1UEChMYSW50ZXJuZXQgV2lkZ2l0cyBQdHkg\n" +
-            "THRkMQ0wCwYDVQQDEwRyb290ggECMA0GCSqGSIb3DQEBBQUAA4GBAKcvMddSOTjn\n" +
-            "0XQpvTuIAxHwMdu/UUXHHYbVs7OFk7+MLdMrQnqEroWbBt1aI6xB30ZTbrzXnMgP\n" +
-            "4QJIF1Dt0ScLaQwUbVOO4+mPetet4otGb3tLTYYakQXDhAGKewm01Qa5wk9SG2PH\n" +
-            "AOLB40noJ5BY8ZYo2Z4DNhFFDG0QfAf3\n" +
-            "-----END CERTIFICATE-----\n" +
-            "-----BEGIN CERTIFICATE-----\n" +
-            "MIICLzCCAZigAwIBAgIBAjANBgkqhkiG9w0BAQUFADBUMQswCQYDVQQGEwJBVTET\n" +
-            "MBEGA1UECBMKU29tZS1TdGF0ZTEhMB8GA1UEChMYSW50ZXJuZXQgV2lkZ2l0cyBQ\n" +
-            "dHkgTHRkMQ0wCwYDVQQDEwRyb290MB4XDTEwMDkwMTIxMTAyNloXDTExMDkwMTIx\n" +
-            "MTAyNlowVTELMAkGA1UEBhMCQVUxEzARBgNVBAgTClNvbWUtU3RhdGUxITAfBgNV\n" +
-            "BAoTGEludGVybmV0IFdpZGdpdHMgUHR5IEx0ZDEOMAwGA1UEAxMFdXNlcjEwgZ8w\n" +
-            "DQYJKoZIhvcNAQEBBQADgY0AMIGJAoGBAMt+ckt5kpLzIY3lVxS0aQi5m+mM5Kgv\n" +
-            "mnmHtUkbs8M7NDqQb7hO58+1zbq/LC+1PsaRkQ+iFLPmI2YvqlKGnvyqWjEzfzol\n" +
-            "GAQlpTdQoQkatwm8hHzNoVhY48wP5+bu7eqBMIIpAGRNPwxizercohcQZksOpycy\n" +
-            "bxgOX2LtzgBjAgMBAAGjEDAOMAwGA1UdEwQFMAMBAf8wDQYJKoZIhvcNAQEFBQAD\n" +
-            "gYEANi9nG202uyhGpN2tt699A5tPF7apic7+vfkeA5i7zxvynqUj5mBhVbVheyOu\n" +
-            "SSkmNG4xGMAkcBK4PevSpHMNnTTcTTNuA22QWhnndm+VIfcIHSSWmqm1KiTZ3LM3\n" +
-            "6OLT8N+OVZEHVYDycb6hbkl6SkgkeXmpi+vqGFpx/Q+aj4o=\n" +
-            "-----END CERTIFICATE-----\n" +
-            "-----BEGIN CERTIFICATE-----\n" +
-            "MIICzTCCAjagAwIBAgIBADANBgkqhkiG9w0BAQUFADBUMQswCQYDVQQGEwJBVTET\n" +
-            "MBEGA1UECBMKU29tZS1TdGF0ZTEhMB8GA1UEChMYSW50ZXJuZXQgV2lkZ2l0cyBQ\n" +
-            "dHkgTHRkMQ0wCwYDVQQDEwRyb290MB4XDTEwMDkwMTIxMDYzOFoXDTEzMDgzMTIx\n" +
-            "MDYzOFowVDELMAkGA1UEBhMCQVUxEzARBgNVBAgTClNvbWUtU3RhdGUxITAfBgNV\n" +
-            "BAoTGEludGVybmV0IFdpZGdpdHMgUHR5IEx0ZDENMAsGA1UEAxMEcm9vdDCBnzAN\n" +
-            "BgkqhkiG9w0BAQEFAAOBjQAwgYkCgYEAo5iX69wYP/sMNzfKSTHLxdtFOLkbakDH\n" +
-            "h0MPxcXsG53LRdpUpZe1kf4DjTZGZ3PLGW9F+eJtEQ2DP6JWU20lLP4vosKUTZvw\n" +
-            "dsrftKkMPiGVqlKTwDvZI2/6tWlmGEUCdRXg1sTHzgQguaXscLCdC/+VzwaASnL1\n" +
-            "Pk0GDVpWcFUCAwEAAaOBrjCBqzAdBgNVHQ4EFgQUdDjaTf5WazoaumyVCaQ5tU55\n" +
-            "EUYwfAYDVR0jBHUwc4AUdDjaTf5WazoaumyVCaQ5tU55EUahWKRWMFQxCzAJBgNV\n" +
-            "BAYTAkFVMRMwEQYDVQQIEwpTb21lLVN0YXRlMSEwHwYDVQQKExhJbnRlcm5ldCBX\n" +
-            "aWRnaXRzIFB0eSBMdGQxDTALBgNVBAMTBHJvb3SCAQAwDAYDVR0TBAUwAwEB/zAN\n" +
-            "BgkqhkiG9w0BAQUFAAOBgQCHqyne7jWV2tk4VdHazHLdtVMQarGqVN8NOsb1T0zl\n" +
-            "RMRXX9UHRoDs968z7ZOAI7i2TwD/JxhwvlQOnVEQT1Wf4zfU4LGsyR7Igb3mwotU\n" +
-            "z67MiR3KpBCAVdsiA0Gv4xVCYGZsAqyrl0Ob3BDJe+Ce0eSSfWY3DWI7GEf3tYUz\n" +
-            "qQ==\n" +
-            "-----END CERTIFICATE-----\n",
+                "-----BEGIN CERTIFICATE-----\n" + 
+                "MIIC9TCCAl6gAwIBAgIJAKzELyBLY/ZUMA0GCSqGSIb3DQEBBQUAMH4xCzAJBgNV\n" + 
+                "BAYTAlVTMRMwEQYDVQQIEwpXYXNoaW5ndG9uMRAwDgYDVQQHEwdTZWF0dGxlMSYw\n" + 
+                "JAYDVQQKEx1RdWFsY29tbSBJbm92YXRpb24gQ2VudGVyIEluYzEQMA4GA1UECxMH\n" + 
+                "QWxsSm95bjEOMAwGA1UEAxMFdXNlcjEwHhcNMTIwOTA1MTg1NjAwWhcNMTMwOTA1\n" + 
+                "MTg1NjAwWjB+MQswCQYDVQQGEwJVUzETMBEGA1UECBMKV2FzaGluZ3RvbjEQMA4G\n" + 
+                "A1UEBxMHU2VhdHRsZTEmMCQGA1UEChMdUXVhbGNvbW0gSW5vdmF0aW9uIENlbnRl\n" + 
+                "ciBJbmMxEDAOBgNVBAsTB0FsbEpveW4xDjAMBgNVBAMTBXVzZXIyMIGfMA0GCSqG\n" + 
+                "SIb3DQEBAQUAA4GNADCBiQKBgQDzgMQXqHNWDcNmPfzbV7pOK5hZy3qpNjaKIxur\n" + 
+                "2Fk2/Fm98UuymoxIGPep3evoVPuTcxSzUshAbc7Aouysl1c3iVvnzikEVwvyEViS\n" + 
+                "Z4DzhZtIXiWhlWQ9JZHRiclcPXIdlS0jgj6WFE4ozmzXY2OKEMD1ZlDL3xcHsvNQ\n" + 
+                "VoebqwIDAQABo3sweTAJBgNVHRMEAjAAMCwGCWCGSAGG+EIBDQQfFh1PcGVuU1NM\n" + 
+                "IEdlbmVyYXRlZCBDZXJ0aWZpY2F0ZTAdBgNVHQ4EFgQUlTbzPv5WYNy2CSvTFhzd\n" + 
+                "NsvplxgwHwYDVR0jBBgwFoAUgGt06c4X1FZOTk/G5P+NtjiT3QkwDQYJKoZIhvcN\n" + 
+                "AQEFBQADgYEAOGoWYnzktXtn9cBZVDNTWML3wVIjpcUt2ctWl2L0lBXm96mJeoof\n" + 
+                "dgCAKU1qaAqhLOF9JoZncMKy7O8HjcHbC9g4AeNCAAarX7ImIu06pQA7qqEUovis\n" + 
+                "nVil5SfY36BZeSUO2jGwubihv9wz2KWc18HFtoTZQkY3PNKbBxThrGY=\n" + 
+                "-----END CERTIFICATE-----\n" + 
+                "-----BEGIN CERTIFICATE-----\n" + 
+                "MIIDODCCAqGgAwIBAgIJAKzELyBLY/ZTMA0GCSqGSIb3DQEBBQUAMGsxCzAJBgNV\n" + 
+                "BAYTAlVTMRMwEQYDVQQIEwpXYXNoaW5ndG9uMSYwJAYDVQQKEx1RdWFsY29tbSBJ\n" + 
+                "bm92YXRpb24gQ2VudGVyIEluYzEQMA4GA1UECxMHQWxsSm95bjENMAsGA1UEAxME\n" + 
+                "cm9vdDAeFw0xMjA5MDUxODUyNDFaFw0xMzA5MDUxODUyNDFaMH4xCzAJBgNVBAYT\n" + 
+                "AlVTMRMwEQYDVQQIEwpXYXNoaW5ndG9uMRAwDgYDVQQHEwdTZWF0dGxlMSYwJAYD\n" + 
+                "VQQKEx1RdWFsY29tbSBJbm92YXRpb24gQ2VudGVyIEluYzEQMA4GA1UECxMHQWxs\n" + 
+                "Sm95bjEOMAwGA1UEAxMFdXNlcjEwgZ8wDQYJKoZIhvcNAQEBBQADgY0AMIGJAoGB\n" + 
+                "AMG1SHo03IBNJW12z3PMmthIbkWsfo+z2S2VCXu4rz8OLWGKhRgSs8cNVvmBBf43\n" + 
+                "DTH/RVHC2500fYO2XtW6G8EmnZf12oUAmDnh+1LSsc/Mgj+Nx/1qiu0Mx4vVr9XJ\n" + 
+                "sZRW2PYECcKpOyEdVQ6bKfQ7pC+UGUiRaWDvc7T0kk8/AgMBAAGjgdAwgc0wHQYD\n" + 
+                "VR0OBBYEFIBrdOnOF9RWTk5PxuT/jbY4k90JMIGdBgNVHSMEgZUwgZKAFNBMQcb/\n" + 
+                "WuptvxM86Ww0lLDgGlvmoW+kbTBrMQswCQYDVQQGEwJVUzETMBEGA1UECBMKV2Fz\n" + 
+                "aGluZ3RvbjEmMCQGA1UEChMdUXVhbGNvbW0gSW5vdmF0aW9uIENlbnRlciBJbmMx\n" + 
+                "EDAOBgNVBAsTB0FsbEpveW4xDTALBgNVBAMTBHJvb3SCCQCsxC8gS2P2UjAMBgNV\n" + 
+                "HRMEBTADAQH/MA0GCSqGSIb3DQEBBQUAA4GBAD/6ZvXjwyBJvmzsgXBa9B/9GuxS\n" + 
+                "AzhFgR1hqpGCtpLdIw6pgidIZZYAmssC+I01aSaw3s6+DkIX7d6jk24Cjqtjud9z\n" + 
+                "xDn81hy31J1mLyiuDxiVJOtuiG9xWSEuWL00WhcS3XSMMSd/Qu+Hoyj0Tr5kLkh7\n" + 
+                "4G4b4gh4cl4WH0co\n" + 
+                "-----END CERTIFICATE-----\n" + 
+                "-----BEGIN CERTIFICATE-----\n" + 
+                "MIIDJTCCAo6gAwIBAgIJAKzELyBLY/ZSMA0GCSqGSIb3DQEBBQUAMGsxCzAJBgNV\n" + 
+                "BAYTAlVTMRMwEQYDVQQIEwpXYXNoaW5ndG9uMSYwJAYDVQQKEx1RdWFsY29tbSBJ\n" + 
+                "bm92YXRpb24gQ2VudGVyIEluYzEQMA4GA1UECxMHQWxsSm95bjENMAsGA1UEAxME\n" + 
+                "cm9vdDAeFw0xMjA5MDUxODQ2MThaFw0xNTA5MDUxODQ2MThaMGsxCzAJBgNVBAYT\n" + 
+                "AlVTMRMwEQYDVQQIEwpXYXNoaW5ndG9uMSYwJAYDVQQKEx1RdWFsY29tbSBJbm92\n" + 
+                "YXRpb24gQ2VudGVyIEluYzEQMA4GA1UECxMHQWxsSm95bjENMAsGA1UEAxMEcm9v\n" + 
+                "dDCBnzANBgkqhkiG9w0BAQEFAAOBjQAwgYkCgYEA2QnKj0TcH5huT+gnSQHQIMdG\n" + 
+                "1VaYDerPomrYplLwWOLj+ljWqOtf77Dt5aywutZq/ytYLvKMIQo9MGcT/QS7HsIP\n" + 
+                "B+Gg8s/U3qCA4s2ooxK9ZGkzcfL/lWnsce1amQcmsxK9rp2zhZZPyqA32TDSszDz\n" + 
+                "jT9RCCQ1ZIRPLgf4gjkCAwEAAaOB0DCBzTAdBgNVHQ4EFgQU0ExBxv9a6m2/Ezzp\n" + 
+                "bDSUsOAaW+YwgZ0GA1UdIwSBlTCBkoAU0ExBxv9a6m2/EzzpbDSUsOAaW+ahb6Rt\n" + 
+                "MGsxCzAJBgNVBAYTAlVTMRMwEQYDVQQIEwpXYXNoaW5ndG9uMSYwJAYDVQQKEx1R\n" + 
+                "dWFsY29tbSBJbm92YXRpb24gQ2VudGVyIEluYzEQMA4GA1UECxMHQWxsSm95bjEN\n" + 
+                "MAsGA1UEAxMEcm9vdIIJAKzELyBLY/ZSMAwGA1UdEwQFMAMBAf8wDQYJKoZIhvcN\n" + 
+                "AQEFBQADgYEAXOy8PYvGhqfJMN7fMDLFIt1TE52nd6WS2+q8GQQtd+C8O5RfwJig\n" + 
+                "i2Ryw0C5CLRZ2UIGZcOCqpzTAQnL4oATbbzJ9Tbpw0HJwoffhb1xl3wiSbnqowEZ\n" + 
+                "cXeaNG4LtLamsHWBLtYfaq1tDK8JlUzuzPP7a20yOH7tGegFtWDSHYE=\n" + 
+                "-----END CERTIFICATE-----\n",
             /* privateKey */
-            "-----BEGIN RSA PRIVATE KEY-----\n" +
-            "Proc-Type: 4,ENCRYPTED\n" +
-            "DEK-Info: DES-EDE3-CBC,B2C36955B455FEFA\n" +
-            "\n" +
-            "sb3V1Egfy5taVkS5jGUSdsdm51Aw65e8cqSr2E/2pcfbWzZmVwFx9igxZgqujPCh\n" +
-            "4lIvyueeVcVA92o58vmnsAdBPss4zSAOMlDxy/JEpbuGHiDVO1nsKWiKKmMimcv6\n" +
-            "Z3N69KbA+2hP7DODen7Qs/57a44I6R7HXGfwTalWPc/Q25VZGMhhtAJWDQ634zwo\n" +
-            "NPm1Q5qm2t3ZWQG/d1lTRsYmYGdGmp5xpeTRC/ghLei5HYAW72jO0HEvypjZP86g\n" +
-            "2ghCazw/r2nLvOMoMjjTDddqJTUzuNOVEzka2A6u7htrRR933uBcsmQCL8xK7PsV\n" +
-            "waWBMAh1PcRTSReJJJ62WrIo/+QQ84FwV5ms7cDCPJCSNDa6v7XEmtN0E2kEnvfA\n" +
-            "aAH2JEZjqOHor3n5od0OaP635VexZws7/Dg2jYWEi/jzW6WM7rmYkTZep4xkycoj\n" +
-            "0Utj79Kt1xa/pDHMYjHhQcE7qmrL06VtMbwWaoi2e92DhhlySAaGlnmigVMZiwIk\n" +
-            "TXyClSCgmJF1B7shgsNrIGCGZI16IvtHHcj6c4kmTCHZD7OMwNKUFFdxe4jHFrHn\n" +
-            "xgvc2Lx3ZWZhXw0jKzKnWEU2oRzQwlAnYmeghIALgvAHJXLftAa92E2t27XZ0Yrs\n" +
-            "OecVuvWq6QtzNhdutR9L3CP7IS1lzq2iIssi6FcGh3tUFKcFDyQRZm1nq9il1Ezn\n" +
-            "NMB96oIxGATen1xMsHxnJZGJ120ZYE7Zp/8WI/sS+4G1HWVL2cetLqRfZKvpYT+V\n" +
-            "sFYcTy+qiIRuBREH/t4vz1oH65ewIaxDrKjeQxZ0BDqe7+DGVHWi5w==\n" +
-            "-----END RSA PRIVATE KEY-----\n",
+                "-----BEGIN RSA PRIVATE KEY-----\n" + 
+                "Proc-Type: 4,ENCRYPTED\n" + 
+                "DEK-Info: DES-EDE3-CBC,71F819600D5F7145\n" + 
+                "\n" + 
+                "p7XAELEKGNPxi88WkoRP7DYj4NqFrBHxEFk86i4it+r/40Vkp8p7pR2cHA/dNOui\n" + 
+                "cVufyDXvEaRvlNZPVPv/NVmS2Mg/B4TZFvHgUB6tSg39yeS/QxlioT+stYUPci+W\n" + 
+                "B/6AESBhbBk7va911N1RZemj1VAoGehRkEKRs6R9KrmkuAAOXsN5sXNdBf6Zq5Bd\n" + 
+                "+FLZachgGUAjXkFfViaWGu6ECRvG4U3ILHeKUpyV4Ji0MGVVC13gHnAATzUvcY+8\n" + 
+                "jxmKVsMb5CwmIyDHZuVDhF5KjM75cppgkxY0xxcBEyUigFuXmmq9T1Vyl3HEmY/y\n" + 
+                "zxp2k5fHG+pqKq2Y+IJ3i7A5bu8tRX1jvil46CZ7ilehgcnnW6twShOaOloSzA8S\n" + 
+                "DMBGPPvGl6LqlswgOSwUmQcvYtkEYhs+sBDcBLSP7cSGMT0pD6EjG33NzAX2SmvU\n" + 
+                "9G8KdGN6rulQaB7d/aaxlCcDKVox4+ecYbz+wKLnLJ3CPL8I5lyMSXRKWLbMesDJ\n" + 
+                "nctFQlicrkfngM180f2GPgMaNlNg+APjCNy2g/6gRQoDSPAUsINFQrAEDXencpAj\n" + 
+                "Rnx+3vyVTd9yIXVIHnGFHnffL+JfeeDfzaBc0kPe9p8xCevJiP1hMZp8XJRZ71ZO\n" + 
+                "sMaOYDXQ19UKz63qpFdlGO0vpVgZsdUE6uwbE3yi8jsDRvgjXMzaecAV/oOi9Uei\n" + 
+                "1DwbhNqgFThTZ5/G+fKvWsFdMmVkM7cF9aJfwSi6yODtnf9jQkGmlrZAVK2dHAQy\n" + 
+                "i3LKcBV1PuCe7QqyjS+VUQcqcWG4hOlfz4277LhfwxPzmFg2v53IPQ==\n" + 
+                "-----END RSA PRIVATE KEY-----\n",
             /* password */
             "user2".toCharArray());
         /* Trust client certificate */
         serviceAuthListener.addTrustAnchor(
             "-----BEGIN CERTIFICATE-----\n" +
-            "MIIBszCCARwCCQDuCh+BWVBk2DANBgkqhkiG9w0BAQUFADAeMQ0wCwYDVQQKDARN\n" +
-            "QnVzMQ0wCwYDVQQDDARHcmVnMB4XDTEwMDUxNzE1MTg1N1oXDTExMDUxNzE1MTg1\n" +
-            "N1owHjENMAsGA1UECgwETUJ1czENMAsGA1UEAwwER3JlZzCBnzANBgkqhkiG9w0B\n" +
-            "AQEFAAOBjQAwgYkCgYEArSd4r62mdaIRG9xZPDAXfImt8e7GTIyXeM8z49Ie1mrQ\n" +
-            "h7roHbn931Znzn20QQwFD6pPC7WxStXJVH0iAoYgzzPsXV8kZdbkLGUMPl2GoZY3\n" +
-            "xDSD+DA3m6krcXcN7dpHv9OlN0D9Trc288GYuFEENpikZvQhMKPDUAEkucQ95Z8C\n" +
-            "AwEAATANBgkqhkiG9w0BAQUFAAOBgQBkYY6zzf92LRfMtjkKs2am9qvjbqXyDJLS\n" +
-            "viKmYe1tGmNBUzucDC5w6qpPCTSe23H2qup27///fhUUuJ/ssUnJ+Y77jM/u1O9q\n" +
-            "PIn+u89hRmqY5GKHnUSZZkbLB/yrcFEchHli3vLo4FOhVVHwpnwLtWSpfBF9fWcA\n" +
-            "7THIAV79Lg==\n" +
+            "MIIC2zCCAkSgAwIBAgIJALP2kEZ4a99OMA0GCSqGSIb3DQEBBQUAMFMxCzAJBgNV\n" +
+            "BAYTAk5BMRMwEQYDVQQIEwpTb21lLVN0YXRlMQ0wCwYDVQQKEwRRVWlDMRAwDgYD\n" +
+            "VQQLEwdBbGxKb3luMQ4wDAYDVQQDEwV1c2VyMTAeFw0xMTA2MDMyMTUxMTRaFw0y\n" +
+            "MTA1MzEyMTUxMTRaMFMxCzAJBgNVBAYTAk5BMRMwEQYDVQQIEwpTb21lLVN0YXRl\n" +
+            "MQ0wCwYDVQQKEwRRVWlDMRAwDgYDVQQLEwdBbGxKb3luMQ4wDAYDVQQDEwV1c2Vy\n" +
+            "MTCBnzANBgkqhkiG9w0BAQEFAAOBjQAwgYkCgYEArSd4r62mdaIRG9xZPDAXfImt\n" +
+            "8e7GTIyXeM8z49Ie1mrQh7roHbn931Znzn20QQwFD6pPC7WxStXJVH0iAoYgzzPs\n" +
+            "XV8kZdbkLGUMPl2GoZY3xDSD+DA3m6krcXcN7dpHv9OlN0D9Trc288GYuFEENpik\n" +
+            "ZvQhMKPDUAEkucQ95Z8CAwEAAaOBtjCBszAdBgNVHQ4EFgQUuXlRkdpOWs3KC1EX\n" +
+            "C6uWyyelCmUwgYMGA1UdIwR8MHqAFLl5UZHaTlrNygtRFwurlssnpQploVekVTBT\n" +
+            "MQswCQYDVQQGEwJOQTETMBEGA1UECBMKU29tZS1TdGF0ZTENMAsGA1UEChMEUVVp\n" +
+            "QzEQMA4GA1UECxMHQWxsSm95bjEOMAwGA1UEAxMFdXNlcjGCCQCz9pBGeGvfTjAM\n" +
+            "BgNVHRMEBTADAQH/MA0GCSqGSIb3DQEBBQUAA4GBACllsq/pzX5A63jxy7VHBkBN\n" +
+            "ahwg+1QxcWALnns7JheIp8GhewzmuHnKlPsEXhhfF+zxuBUsN8IPUfEmcI/HlvuL\n" +
+            "cBBinj/pC7WrvHvSPUoXVm1pt8uTbEwp84J59dXuruAkpjQbAJVXcYtyz+TD19/s\n" +
+            "NeEMMSIgpTeBZoUP/kGQ\n" +
             "-----END CERTIFICATE-----");
         RsaAuthListener authListener = new RsaAuthListener(
             /* certificate */
             "-----BEGIN CERTIFICATE-----\n" +
-            "MIIBszCCARwCCQDuCh+BWVBk2DANBgkqhkiG9w0BAQUFADAeMQ0wCwYDVQQKDARN\n" +
-            "QnVzMQ0wCwYDVQQDDARHcmVnMB4XDTEwMDUxNzE1MTg1N1oXDTExMDUxNzE1MTg1\n" +
-            "N1owHjENMAsGA1UECgwETUJ1czENMAsGA1UEAwwER3JlZzCBnzANBgkqhkiG9w0B\n" +
-            "AQEFAAOBjQAwgYkCgYEArSd4r62mdaIRG9xZPDAXfImt8e7GTIyXeM8z49Ie1mrQ\n" +
-            "h7roHbn931Znzn20QQwFD6pPC7WxStXJVH0iAoYgzzPsXV8kZdbkLGUMPl2GoZY3\n" +
-            "xDSD+DA3m6krcXcN7dpHv9OlN0D9Trc288GYuFEENpikZvQhMKPDUAEkucQ95Z8C\n" +
-            "AwEAATANBgkqhkiG9w0BAQUFAAOBgQBkYY6zzf92LRfMtjkKs2am9qvjbqXyDJLS\n" +
-            "viKmYe1tGmNBUzucDC5w6qpPCTSe23H2qup27///fhUUuJ/ssUnJ+Y77jM/u1O9q\n" +
-            "PIn+u89hRmqY5GKHnUSZZkbLB/yrcFEchHli3vLo4FOhVVHwpnwLtWSpfBF9fWcA\n" +
-            "7THIAV79Lg==\n" +
+            "MIIC2zCCAkSgAwIBAgIJALP2kEZ4a99OMA0GCSqGSIb3DQEBBQUAMFMxCzAJBgNV\n" +
+            "BAYTAk5BMRMwEQYDVQQIEwpTb21lLVN0YXRlMQ0wCwYDVQQKEwRRVWlDMRAwDgYD\n" +
+            "VQQLEwdBbGxKb3luMQ4wDAYDVQQDEwV1c2VyMTAeFw0xMTA2MDMyMTUxMTRaFw0y\n" +
+            "MTA1MzEyMTUxMTRaMFMxCzAJBgNVBAYTAk5BMRMwEQYDVQQIEwpTb21lLVN0YXRl\n" +
+            "MQ0wCwYDVQQKEwRRVWlDMRAwDgYDVQQLEwdBbGxKb3luMQ4wDAYDVQQDEwV1c2Vy\n" +
+            "MTCBnzANBgkqhkiG9w0BAQEFAAOBjQAwgYkCgYEArSd4r62mdaIRG9xZPDAXfImt\n" +
+            "8e7GTIyXeM8z49Ie1mrQh7roHbn931Znzn20QQwFD6pPC7WxStXJVH0iAoYgzzPs\n" +
+            "XV8kZdbkLGUMPl2GoZY3xDSD+DA3m6krcXcN7dpHv9OlN0D9Trc288GYuFEENpik\n" +
+            "ZvQhMKPDUAEkucQ95Z8CAwEAAaOBtjCBszAdBgNVHQ4EFgQUuXlRkdpOWs3KC1EX\n" +
+            "C6uWyyelCmUwgYMGA1UdIwR8MHqAFLl5UZHaTlrNygtRFwurlssnpQploVekVTBT\n" +
+            "MQswCQYDVQQGEwJOQTETMBEGA1UECBMKU29tZS1TdGF0ZTENMAsGA1UEChMEUVVp\n" +
+            "QzEQMA4GA1UECxMHQWxsSm95bjEOMAwGA1UEAxMFdXNlcjGCCQCz9pBGeGvfTjAM\n" +
+            "BgNVHRMEBTADAQH/MA0GCSqGSIb3DQEBBQUAA4GBACllsq/pzX5A63jxy7VHBkBN\n" +
+            "ahwg+1QxcWALnns7JheIp8GhewzmuHnKlPsEXhhfF+zxuBUsN8IPUfEmcI/HlvuL\n" +
+            "cBBinj/pC7WrvHvSPUoXVm1pt8uTbEwp84J59dXuruAkpjQbAJVXcYtyz+TD19/s\n" +
+            "NeEMMSIgpTeBZoUP/kGQ\n" +
             "-----END CERTIFICATE-----",
             /* privateKey */
             "-----BEGIN RSA PRIVATE KEY-----\n" +
@@ -1013,29 +1073,30 @@ public class AuthListenerTest extends TestCase {
             "123456".toCharArray());
         /* Trust service root certificate */
         authListener.addTrustAnchor(
-            "-----BEGIN CERTIFICATE-----\n" +
-            "MIICzTCCAjagAwIBAgIBADANBgkqhkiG9w0BAQUFADBUMQswCQYDVQQGEwJBVTET\n" +
-            "MBEGA1UECBMKU29tZS1TdGF0ZTEhMB8GA1UEChMYSW50ZXJuZXQgV2lkZ2l0cyBQ\n" +
-            "dHkgTHRkMQ0wCwYDVQQDEwRyb290MB4XDTEwMDkwMTIxMDYzOFoXDTEzMDgzMTIx\n" +
-            "MDYzOFowVDELMAkGA1UEBhMCQVUxEzARBgNVBAgTClNvbWUtU3RhdGUxITAfBgNV\n" +
-            "BAoTGEludGVybmV0IFdpZGdpdHMgUHR5IEx0ZDENMAsGA1UEAxMEcm9vdDCBnzAN\n" +
-            "BgkqhkiG9w0BAQEFAAOBjQAwgYkCgYEAo5iX69wYP/sMNzfKSTHLxdtFOLkbakDH\n" +
-            "h0MPxcXsG53LRdpUpZe1kf4DjTZGZ3PLGW9F+eJtEQ2DP6JWU20lLP4vosKUTZvw\n" +
-            "dsrftKkMPiGVqlKTwDvZI2/6tWlmGEUCdRXg1sTHzgQguaXscLCdC/+VzwaASnL1\n" +
-            "Pk0GDVpWcFUCAwEAAaOBrjCBqzAdBgNVHQ4EFgQUdDjaTf5WazoaumyVCaQ5tU55\n" +
-            "EUYwfAYDVR0jBHUwc4AUdDjaTf5WazoaumyVCaQ5tU55EUahWKRWMFQxCzAJBgNV\n" +
-            "BAYTAkFVMRMwEQYDVQQIEwpTb21lLVN0YXRlMSEwHwYDVQQKExhJbnRlcm5ldCBX\n" +
-            "aWRnaXRzIFB0eSBMdGQxDTALBgNVBAMTBHJvb3SCAQAwDAYDVR0TBAUwAwEB/zAN\n" +
-            "BgkqhkiG9w0BAQUFAAOBgQCHqyne7jWV2tk4VdHazHLdtVMQarGqVN8NOsb1T0zl\n" +
-            "RMRXX9UHRoDs968z7ZOAI7i2TwD/JxhwvlQOnVEQT1Wf4zfU4LGsyR7Igb3mwotU\n" +
-            "z67MiR3KpBCAVdsiA0Gv4xVCYGZsAqyrl0Ob3BDJe+Ce0eSSfWY3DWI7GEf3tYUz\n" +
-            "qQ==\n" +
-            "-----END CERTIFICATE-----\n");
+                "-----BEGIN CERTIFICATE-----\n" + 
+                "MIIDJTCCAo6gAwIBAgIJAKzELyBLY/ZSMA0GCSqGSIb3DQEBBQUAMGsxCzAJBgNV\n" + 
+                "BAYTAlVTMRMwEQYDVQQIEwpXYXNoaW5ndG9uMSYwJAYDVQQKEx1RdWFsY29tbSBJ\n" + 
+                "bm92YXRpb24gQ2VudGVyIEluYzEQMA4GA1UECxMHQWxsSm95bjENMAsGA1UEAxME\n" + 
+                "cm9vdDAeFw0xMjA5MDUxODQ2MThaFw0xNTA5MDUxODQ2MThaMGsxCzAJBgNVBAYT\n" + 
+                "AlVTMRMwEQYDVQQIEwpXYXNoaW5ndG9uMSYwJAYDVQQKEx1RdWFsY29tbSBJbm92\n" + 
+                "YXRpb24gQ2VudGVyIEluYzEQMA4GA1UECxMHQWxsSm95bjENMAsGA1UEAxMEcm9v\n" + 
+                "dDCBnzANBgkqhkiG9w0BAQEFAAOBjQAwgYkCgYEA2QnKj0TcH5huT+gnSQHQIMdG\n" + 
+                "1VaYDerPomrYplLwWOLj+ljWqOtf77Dt5aywutZq/ytYLvKMIQo9MGcT/QS7HsIP\n" + 
+                "B+Gg8s/U3qCA4s2ooxK9ZGkzcfL/lWnsce1amQcmsxK9rp2zhZZPyqA32TDSszDz\n" + 
+                "jT9RCCQ1ZIRPLgf4gjkCAwEAAaOB0DCBzTAdBgNVHQ4EFgQU0ExBxv9a6m2/Ezzp\n" + 
+                "bDSUsOAaW+YwgZ0GA1UdIwSBlTCBkoAU0ExBxv9a6m2/EzzpbDSUsOAaW+ahb6Rt\n" + 
+                "MGsxCzAJBgNVBAYTAlVTMRMwEQYDVQQIEwpXYXNoaW5ndG9uMSYwJAYDVQQKEx1R\n" + 
+                "dWFsY29tbSBJbm92YXRpb24gQ2VudGVyIEluYzEQMA4GA1UECxMHQWxsSm95bjEN\n" + 
+                "MAsGA1UEAxMEcm9vdIIJAKzELyBLY/ZSMAwGA1UdEwQFMAMBAf8wDQYJKoZIhvcN\n" + 
+                "AQEFBQADgYEAXOy8PYvGhqfJMN7fMDLFIt1TE52nd6WS2+q8GQQtd+C8O5RfwJig\n" + 
+                "i2Ryw0C5CLRZ2UIGZcOCqpzTAQnL4oATbbzJ9Tbpw0HJwoffhb1xl3wiSbnqowEZ\n" + 
+                "cXeaNG4LtLamsHWBLtYfaq1tDK8JlUzuzPP7a20yOH7tGegFtWDSHYE=\n" + 
+                "-----END CERTIFICATE-----\n");
         assertEquals(Status.OK, serviceBus.registerAuthListener("ALLJOYN_RSA_KEYX", serviceAuthListener));
         assertEquals(Status.OK, bus.registerAuthListener("ALLJOYN_RSA_KEYX", authListener));
         proxy.Ping("hello");
         assertEquals("user2", authListener.verified);
-        assertEquals("greg", serviceAuthListener.verified);
+        assertEquals("user1", serviceAuthListener.verified);
     }
 
     public void testRsaReject() throws Exception {
@@ -1097,30 +1158,42 @@ public class AuthListenerTest extends TestCase {
         /* Trust client certificate */
         serviceAuthListener.addTrustAnchor(
             "-----BEGIN CERTIFICATE-----\n" +
-            "MIIBszCCARwCCQDuCh+BWVBk2DANBgkqhkiG9w0BAQUFADAeMQ0wCwYDVQQKDARN\n" +
-            "QnVzMQ0wCwYDVQQDDARHcmVnMB4XDTEwMDUxNzE1MTg1N1oXDTExMDUxNzE1MTg1\n" +
-            "N1owHjENMAsGA1UECgwETUJ1czENMAsGA1UEAwwER3JlZzCBnzANBgkqhkiG9w0B\n" +
-            "AQEFAAOBjQAwgYkCgYEArSd4r62mdaIRG9xZPDAXfImt8e7GTIyXeM8z49Ie1mrQ\n" +
-            "h7roHbn931Znzn20QQwFD6pPC7WxStXJVH0iAoYgzzPsXV8kZdbkLGUMPl2GoZY3\n" +
-            "xDSD+DA3m6krcXcN7dpHv9OlN0D9Trc288GYuFEENpikZvQhMKPDUAEkucQ95Z8C\n" +
-            "AwEAATANBgkqhkiG9w0BAQUFAAOBgQBkYY6zzf92LRfMtjkKs2am9qvjbqXyDJLS\n" +
-            "viKmYe1tGmNBUzucDC5w6qpPCTSe23H2qup27///fhUUuJ/ssUnJ+Y77jM/u1O9q\n" +
-            "PIn+u89hRmqY5GKHnUSZZkbLB/yrcFEchHli3vLo4FOhVVHwpnwLtWSpfBF9fWcA\n" +
-            "7THIAV79Lg==\n" +
+            "MIIC2zCCAkSgAwIBAgIJALP2kEZ4a99OMA0GCSqGSIb3DQEBBQUAMFMxCzAJBgNV\n" +
+            "BAYTAk5BMRMwEQYDVQQIEwpTb21lLVN0YXRlMQ0wCwYDVQQKEwRRVWlDMRAwDgYD\n" +
+            "VQQLEwdBbGxKb3luMQ4wDAYDVQQDEwV1c2VyMTAeFw0xMTA2MDMyMTUxMTRaFw0y\n" +
+            "MTA1MzEyMTUxMTRaMFMxCzAJBgNVBAYTAk5BMRMwEQYDVQQIEwpTb21lLVN0YXRl\n" +
+            "MQ0wCwYDVQQKEwRRVWlDMRAwDgYDVQQLEwdBbGxKb3luMQ4wDAYDVQQDEwV1c2Vy\n" +
+            "MTCBnzANBgkqhkiG9w0BAQEFAAOBjQAwgYkCgYEArSd4r62mdaIRG9xZPDAXfImt\n" +
+            "8e7GTIyXeM8z49Ie1mrQh7roHbn931Znzn20QQwFD6pPC7WxStXJVH0iAoYgzzPs\n" +
+            "XV8kZdbkLGUMPl2GoZY3xDSD+DA3m6krcXcN7dpHv9OlN0D9Trc288GYuFEENpik\n" +
+            "ZvQhMKPDUAEkucQ95Z8CAwEAAaOBtjCBszAdBgNVHQ4EFgQUuXlRkdpOWs3KC1EX\n" +
+            "C6uWyyelCmUwgYMGA1UdIwR8MHqAFLl5UZHaTlrNygtRFwurlssnpQploVekVTBT\n" +
+            "MQswCQYDVQQGEwJOQTETMBEGA1UECBMKU29tZS1TdGF0ZTENMAsGA1UEChMEUVVp\n" +
+            "QzEQMA4GA1UECxMHQWxsSm95bjEOMAwGA1UEAxMFdXNlcjGCCQCz9pBGeGvfTjAM\n" +
+            "BgNVHRMEBTADAQH/MA0GCSqGSIb3DQEBBQUAA4GBACllsq/pzX5A63jxy7VHBkBN\n" +
+            "ahwg+1QxcWALnns7JheIp8GhewzmuHnKlPsEXhhfF+zxuBUsN8IPUfEmcI/HlvuL\n" +
+            "cBBinj/pC7WrvHvSPUoXVm1pt8uTbEwp84J59dXuruAkpjQbAJVXcYtyz+TD19/s\n" +
+            "NeEMMSIgpTeBZoUP/kGQ\n" +
             "-----END CERTIFICATE-----");
         RsaAuthListener authListener = new RsaAuthListener(
             /* certificate */
             "-----BEGIN CERTIFICATE-----\n" +
-            "MIIBszCCARwCCQDuCh+BWVBk2DANBgkqhkiG9w0BAQUFADAeMQ0wCwYDVQQKDARN\n" +
-            "QnVzMQ0wCwYDVQQDDARHcmVnMB4XDTEwMDUxNzE1MTg1N1oXDTExMDUxNzE1MTg1\n" +
-            "N1owHjENMAsGA1UECgwETUJ1czENMAsGA1UEAwwER3JlZzCBnzANBgkqhkiG9w0B\n" +
-            "AQEFAAOBjQAwgYkCgYEArSd4r62mdaIRG9xZPDAXfImt8e7GTIyXeM8z49Ie1mrQ\n" +
-            "h7roHbn931Znzn20QQwFD6pPC7WxStXJVH0iAoYgzzPsXV8kZdbkLGUMPl2GoZY3\n" +
-            "xDSD+DA3m6krcXcN7dpHv9OlN0D9Trc288GYuFEENpikZvQhMKPDUAEkucQ95Z8C\n" +
-            "AwEAATANBgkqhkiG9w0BAQUFAAOBgQBkYY6zzf92LRfMtjkKs2am9qvjbqXyDJLS\n" +
-            "viKmYe1tGmNBUzucDC5w6qpPCTSe23H2qup27///fhUUuJ/ssUnJ+Y77jM/u1O9q\n" +
-            "PIn+u89hRmqY5GKHnUSZZkbLB/yrcFEchHli3vLo4FOhVVHwpnwLtWSpfBF9fWcA\n" +
-            "7THIAV79Lg==\n" +
+            "MIIC2zCCAkSgAwIBAgIJALP2kEZ4a99OMA0GCSqGSIb3DQEBBQUAMFMxCzAJBgNV\n" +
+            "BAYTAk5BMRMwEQYDVQQIEwpTb21lLVN0YXRlMQ0wCwYDVQQKEwRRVWlDMRAwDgYD\n" +
+            "VQQLEwdBbGxKb3luMQ4wDAYDVQQDEwV1c2VyMTAeFw0xMTA2MDMyMTUxMTRaFw0y\n" +
+            "MTA1MzEyMTUxMTRaMFMxCzAJBgNVBAYTAk5BMRMwEQYDVQQIEwpTb21lLVN0YXRl\n" +
+            "MQ0wCwYDVQQKEwRRVWlDMRAwDgYDVQQLEwdBbGxKb3luMQ4wDAYDVQQDEwV1c2Vy\n" +
+            "MTCBnzANBgkqhkiG9w0BAQEFAAOBjQAwgYkCgYEArSd4r62mdaIRG9xZPDAXfImt\n" +
+            "8e7GTIyXeM8z49Ie1mrQh7roHbn931Znzn20QQwFD6pPC7WxStXJVH0iAoYgzzPs\n" +
+            "XV8kZdbkLGUMPl2GoZY3xDSD+DA3m6krcXcN7dpHv9OlN0D9Trc288GYuFEENpik\n" +
+            "ZvQhMKPDUAEkucQ95Z8CAwEAAaOBtjCBszAdBgNVHQ4EFgQUuXlRkdpOWs3KC1EX\n" +
+            "C6uWyyelCmUwgYMGA1UdIwR8MHqAFLl5UZHaTlrNygtRFwurlssnpQploVekVTBT\n" +
+            "MQswCQYDVQQGEwJOQTETMBEGA1UECBMKU29tZS1TdGF0ZTENMAsGA1UEChMEUVVp\n" +
+            "QzEQMA4GA1UECxMHQWxsSm95bjEOMAwGA1UEAxMFdXNlcjGCCQCz9pBGeGvfTjAM\n" +
+            "BgNVHRMEBTADAQH/MA0GCSqGSIb3DQEBBQUAA4GBACllsq/pzX5A63jxy7VHBkBN\n" +
+            "ahwg+1QxcWALnns7JheIp8GhewzmuHnKlPsEXhhfF+zxuBUsN8IPUfEmcI/HlvuL\n" +
+            "cBBinj/pC7WrvHvSPUoXVm1pt8uTbEwp84J59dXuruAkpjQbAJVXcYtyz+TD19/s\n" +
+            "NeEMMSIgpTeBZoUP/kGQ\n" +
             "-----END CERTIFICATE-----",
             /* privateKey */
             "-----BEGIN RSA PRIVATE KEY-----\n" +
@@ -1146,24 +1219,31 @@ public class AuthListenerTest extends TestCase {
         /* Only trust ourself */
         authListener.addTrustAnchor(
             "-----BEGIN CERTIFICATE-----\n" +
-            "MIIBszCCARwCCQDuCh+BWVBk2DANBgkqhkiG9w0BAQUFADAeMQ0wCwYDVQQKDARN\n" +
-            "QnVzMQ0wCwYDVQQDDARHcmVnMB4XDTEwMDUxNzE1MTg1N1oXDTExMDUxNzE1MTg1\n" +
-            "N1owHjENMAsGA1UECgwETUJ1czENMAsGA1UEAwwER3JlZzCBnzANBgkqhkiG9w0B\n" +
-            "AQEFAAOBjQAwgYkCgYEArSd4r62mdaIRG9xZPDAXfImt8e7GTIyXeM8z49Ie1mrQ\n" +
-            "h7roHbn931Znzn20QQwFD6pPC7WxStXJVH0iAoYgzzPsXV8kZdbkLGUMPl2GoZY3\n" +
-            "xDSD+DA3m6krcXcN7dpHv9OlN0D9Trc288GYuFEENpikZvQhMKPDUAEkucQ95Z8C\n" +
-            "AwEAATANBgkqhkiG9w0BAQUFAAOBgQBkYY6zzf92LRfMtjkKs2am9qvjbqXyDJLS\n" +
-            "viKmYe1tGmNBUzucDC5w6qpPCTSe23H2qup27///fhUUuJ/ssUnJ+Y77jM/u1O9q\n" +
-            "PIn+u89hRmqY5GKHnUSZZkbLB/yrcFEchHli3vLo4FOhVVHwpnwLtWSpfBF9fWcA\n" +
-            "7THIAV79Lg==\n" +
+            "MIIC2zCCAkSgAwIBAgIJALP2kEZ4a99OMA0GCSqGSIb3DQEBBQUAMFMxCzAJBgNV\n" +
+            "BAYTAk5BMRMwEQYDVQQIEwpTb21lLVN0YXRlMQ0wCwYDVQQKEwRRVWlDMRAwDgYD\n" +
+            "VQQLEwdBbGxKb3luMQ4wDAYDVQQDEwV1c2VyMTAeFw0xMTA2MDMyMTUxMTRaFw0y\n" +
+            "MTA1MzEyMTUxMTRaMFMxCzAJBgNVBAYTAk5BMRMwEQYDVQQIEwpTb21lLVN0YXRl\n" +
+            "MQ0wCwYDVQQKEwRRVWlDMRAwDgYDVQQLEwdBbGxKb3luMQ4wDAYDVQQDEwV1c2Vy\n" +
+            "MTCBnzANBgkqhkiG9w0BAQEFAAOBjQAwgYkCgYEArSd4r62mdaIRG9xZPDAXfImt\n" +
+            "8e7GTIyXeM8z49Ie1mrQh7roHbn931Znzn20QQwFD6pPC7WxStXJVH0iAoYgzzPs\n" +
+            "XV8kZdbkLGUMPl2GoZY3xDSD+DA3m6krcXcN7dpHv9OlN0D9Trc288GYuFEENpik\n" +
+            "ZvQhMKPDUAEkucQ95Z8CAwEAAaOBtjCBszAdBgNVHQ4EFgQUuXlRkdpOWs3KC1EX\n" +
+            "C6uWyyelCmUwgYMGA1UdIwR8MHqAFLl5UZHaTlrNygtRFwurlssnpQploVekVTBT\n" +
+            "MQswCQYDVQQGEwJOQTETMBEGA1UECBMKU29tZS1TdGF0ZTENMAsGA1UEChMEUVVp\n" +
+            "QzEQMA4GA1UECxMHQWxsSm95bjEOMAwGA1UEAxMFdXNlcjGCCQCz9pBGeGvfTjAM\n" +
+            "BgNVHRMEBTADAQH/MA0GCSqGSIb3DQEBBQUAA4GBACllsq/pzX5A63jxy7VHBkBN\n" +
+            "ahwg+1QxcWALnns7JheIp8GhewzmuHnKlPsEXhhfF+zxuBUsN8IPUfEmcI/HlvuL\n" +
+            "cBBinj/pC7WrvHvSPUoXVm1pt8uTbEwp84J59dXuruAkpjQbAJVXcYtyz+TD19/s\n" +
+            "NeEMMSIgpTeBZoUP/kGQ\n" +
             "-----END CERTIFICATE-----");
         assertEquals(Status.OK, serviceBus.registerAuthListener("ALLJOYN_RSA_KEYX", serviceAuthListener));
         assertEquals(Status.OK, bus.registerAuthListener("ALLJOYN_RSA_KEYX", authListener));
+        
         try {
             proxy.Ping("hello");
         } catch (BusException ex) {
         }
         assertEquals("user2", authListener.rejected);
-        assertEquals("greg", serviceAuthListener.verified);
+        assertEquals("user1", serviceAuthListener.verified);
     }
 }

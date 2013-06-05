@@ -3,7 +3,10 @@ build
 inc
 *~
 bin
+obj
 gen
 libs
 .settings
-TEST*
+.metadata
+test_report/reports
+MANIFEST.MF

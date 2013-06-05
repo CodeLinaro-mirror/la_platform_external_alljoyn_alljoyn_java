@@ -71,10 +71,14 @@ public class SimpleTest extends TestCase {
         Class[] ifaces = { SimpleInterface.class };
         ProxyBusObject remoteObj = bus.getProxyBusObject("org.alljoyn.bus.samples.simple",
                                                          "/testobject",
+                                                         BusAttachment.SESSION_ID_ANY,
                                                          ifaces);
         SimpleInterface proxy = remoteObj.getInterface(SimpleInterface.class);
 
         /* Call the ping method on the remote object */
         assertEquals("Hello World", proxy.Ping("Hello World"));
+
+        bus.release();
+        bus = null;
     }
 }

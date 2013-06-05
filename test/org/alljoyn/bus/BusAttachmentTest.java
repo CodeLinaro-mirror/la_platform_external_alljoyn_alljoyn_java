@@ -1,5 +1,5 @@
 /**
- * Copyright 2009-2011, Qualcomm Innovation Center, Inc.
+ * Copyright 2009-2013, Qualcomm Innovation Center, Inc.
  * 
  *    Licensed under the Apache License, Version 2.0 (the "License");
  *    you may not use this file except in compliance with the License.
@@ -16,18 +16,13 @@
 
 package org.alljoyn.bus;
 
-import org.alljoyn.bus.BusAttachment;
-import org.alljoyn.bus.BusException;
-import org.alljoyn.bus.BusObject;
-import org.alljoyn.bus.SignalEmitter;
-import org.alljoyn.bus.Status;
+import java.lang.ref.WeakReference;
+
+import junit.framework.TestCase;
+
 import org.alljoyn.bus.annotation.BusSignalHandler;
 import org.alljoyn.bus.ifaces.DBusProxyObj;
-import org.alljoyn.bus.ifaces.AllJoynProxyObj;
 import org.alljoyn.bus.ifaces.Introspectable;
-
-import static junit.framework.Assert.*;
-import junit.framework.TestCase;
 
 public class BusAttachmentTest extends TestCase {
     static {
@@ -37,8 +32,8 @@ public class BusAttachmentTest extends TestCase {
     public class Emitter implements EmitterInterface, BusObject {
         private SignalEmitter emitter;
 
-        public Emitter() { 
-            emitter = new SignalEmitter(this); 
+        public Emitter() {
+            emitter = new SignalEmitter(this);
             emitter.setTimeToLive(1000);
         }
         public void Emit(String string) throws BusException {
@@ -50,7 +45,7 @@ public class BusAttachmentTest extends TestCase {
     }
 
     public class SimpleService implements SimpleInterface, BusObject {
-        public String Ping(String str) { 
+        public String Ping(String str) {
             MessageContext ctx = bus.getMessageContext();
             assertEquals(false, ctx.isUnreliable);
             assertEquals("/simple", ctx.objectPath);
@@ -58,7 +53,7 @@ public class BusAttachmentTest extends TestCase {
             assertEquals("Ping", ctx.memberName);
             assertEquals("s", ctx.signature);
             assertEquals("", ctx.authMechanism);
-            return str; 
+            return str;
         }
     }
 
@@ -71,7 +66,7 @@ public class BusAttachmentTest extends TestCase {
     }
 
     public class AnnotationService implements AnnotationInterface,
-                                              BusObject {
+    BusObject {
         public String DeprecatedMethod(String str) throws BusException { return str; }
         public void NoReplyMethod(String str) throws BusException {}
         public void DeprecatedNoReplyMethod(String str) throws BusException {}
@@ -79,50 +74,71 @@ public class BusAttachmentTest extends TestCase {
     }
 
     private BusAttachment bus;
+    private WeakReference busRef = new WeakReference<BusAttachment>(bus);
+    private BusAttachment otherBus;
+    private WeakReference otherBusRef = new WeakReference<BusAttachment>(otherBus);
     private int handledSignals1;
     private int handledSignals2;
     private int handledSignals3;
     private int handledSignals4;
     private boolean pinRequested;
-    private BusAttachment otherBus;
-    private AllJoynDaemon daemon;
     private String name;
     private String address;
-    private boolean isAndroid = false; // running on android device?
 
-    public BusAttachmentTest(String name) {
-        super(name);
-        if ("The Android Project".equals(System.getProperty("java.vendor"))) 
-        {
-            isAndroid = true;
-        }
-    }
-
+    @Override
     public void setUp() throws Exception {
         bus = null;
+        otherBus = null;
         name = "org.alljoyn.bus.BusAttachmentTest.advertise";
-        address = System.getProperty("org.alljoyn.bus.address", "unix:abstract=bluebus");
+        address = System.getProperty("org.alljoyn.bus.address", "unix:abstract=alljoyn");
     }
 
+    @Override
     public void tearDown() throws Exception {
         System.setProperty("org.alljoyn.bus.address", address);
 
         if (bus != null) {
-            bus.getDBusProxyObj().ReleaseName("org.alljoyn.bus.BusAttachmentTest");
+            assertTrue(bus.isConnected());
             bus.disconnect();
+            assertFalse(bus.isConnected());
+            bus.release();
             bus = null;
         }
 
         if (otherBus != null) {
-            otherBus.getAllJoynProxyObj().CancelAdvertiseName(name);
-            otherBus.getDBusProxyObj().ReleaseName(name);
             otherBus.disconnect();
+            otherBus.release();
             otherBus = null;
         }
-
-        if (daemon != null) {
-            daemon.stop();
+        /*
+         * Each BusAttachment is a very heavy object that creates many file
+         * descripters for each BusAttachment.  This will force Java's Garbage
+         * collector to remove the BusAttachments 'bus' and 'serviceBus' before
+         * continuing on to the next test.
+         */
+        do{
+            System.gc();
+            Thread.sleep(5);
         }
+        while (busRef.get() != null || otherBusRef.get() != null);
+    }
+
+    public synchronized void stopWait() {
+        this.notifyAll();
+    }
+
+    public class Lambda {
+        public boolean func() { return false; }
+    }
+    
+    public boolean waitForLambda(long waitMs, Lambda expression) throws Exception {
+        boolean ret = expression.func();
+        long endMs = System.currentTimeMillis() + waitMs;
+        while (!ret && (System.currentTimeMillis() <= endMs)) {
+            Thread.sleep(5);
+            ret = expression.func();
+        }
+        return ret;
     }
 
     public void testEmitSignalFromUnregisteredSource() throws Exception {
@@ -130,11 +146,13 @@ public class BusAttachmentTest extends TestCase {
         try {
             Emitter emitter = new Emitter();
             emitter.Emit("emit1");
+            emitter = null;
         } catch (BusException ex) {
             thrown = true;
         } finally {
             assertTrue(thrown);
         }
+
     }
 
     public void signalHandler1(String string) throws BusException {
@@ -145,7 +163,7 @@ public class BusAttachmentTest extends TestCase {
         ++handledSignals2;
     }
 
-    public void testRegisterMultipleSignalHandlersForOneSignal() throws Exception {
+    public synchronized void testRegisterMultipleSignalHandlersForOneSignal() throws Exception {
         bus = new BusAttachment(getClass().getName());
         Status status = bus.connect();
         assertEquals(Status.OK, status);
@@ -156,22 +174,68 @@ public class BusAttachmentTest extends TestCase {
 
         handledSignals1 = handledSignals2 = 0;
         status = bus.registerSignalHandler("org.alljoyn.bus.EmitterInterface", "Emit",
-                                            this, getClass().getMethod("signalHandler1", String.class));
+                this, getClass().getMethod("signalHandler1", String.class));
+        assertEquals(Status.OK, status);
+        status = bus.addMatch("type='signal',interface='org.alljoyn.bus.EmitterInterface',member='Emit'");
         assertEquals(Status.OK, status);
         status = bus.registerSignalHandler("org.alljoyn.bus.EmitterInterface", "Emit",
-                                            this, getClass().getMethod("signalHandler2", String.class));
+                this, getClass().getMethod("signalHandler2", String.class));
         assertEquals(Status.OK, status);
+
+        //
+        // Emit a signal and make sure that both of the handlers we registered
+        // receive that signal.
+        //
         emitter.Emit("emit1");
-        Thread.currentThread().sleep(500);
+
+        //
+        // It's hard to say what the minimum time to wait is, but we have to
+        // impose a maximum time or we wait forever.  Any conceivable machine
+        // whether running on a VM or not should be able to send and receive a
+        // signal in ten seconds.  We'll do the wait in increments of one second
+        // to minimize the time in the best case.
+        //
+        for (int i = 0; i < 10; ++i) {
+            this.wait(1000);
+            //
+            // Break out as soon as we see the result we need.
+            //
+            if(handledSignals1 == 1 && handledSignals2 == 1 ) {
+                break;
+            }
+        }
+
         assertEquals(1, handledSignals1);
         assertEquals(1, handledSignals2);
 
         handledSignals1 = handledSignals2 = 0;
-        bus.deregisterSignalHandler(this, getClass().getMethod("signalHandler1", String.class));
+
+        //
+        // Unregister one of the handlers and make sure that the unregistered
+        // handler does not receive the signal but the second handler continues
+        // to get the signal.
+        //
+        bus.unregisterSignalHandler(this, getClass().getMethod("signalHandler1", String.class));
         emitter.Emit("emit2");
-        Thread.currentThread().sleep(500);
+
+        //
+        // We want to wait go make sure that we *don't* see a signal, so we
+        // have to wait long enough for any conceivable machine to possible
+        // receive one.  We can't really wait until the one is received since
+        // the driving thread could be blocked for unknown amounts of time and
+        // could simply come back later and deliver the signal.  So this test
+        // is hard to do in a minimum time.  Since we pulled a time out of the
+        // hat above when we decided that any reasonable machine must be able
+        // to do a signal in ten seconds, we should use that here as well.
+        //
+        this.wait(10000);
         assertEquals(0, handledSignals1);
         assertEquals(1, handledSignals2);
+        bus.unregisterSignalHandler(this, getClass().getMethod("signalHandler2", String.class));
+        status = bus.removeMatch("type='signal',interface='org.alljoyn.bus.EmitterInterface',member='Emit'");
+        assertEquals(Status.OK, status);
+        emitter = null;
+        status = null;
     }
 
     public void testRegisterSignalHandlerNoLocalObject() throws Exception {
@@ -179,9 +243,10 @@ public class BusAttachmentTest extends TestCase {
         Status status = bus.connect();
         assertEquals(Status.OK, status);
 
-        status = bus.registerSignalHandler("org.alljoyn.bus.EmitterInterface", "Emit", 
-                                            this, getClass().getMethod("signalHandler1", String.class));
+        status = bus.registerSignalHandler("org.alljoyn.bus.EmitterInterface", "Emit",
+                this, getClass().getMethod("signalHandler1", String.class));
         assertEquals(Status.OK, status);
+        bus.unregisterSignalHandler(this, getClass().getMethod("signalHandler1", String.class));
     }
 
     public class SignalHandlers {
@@ -208,13 +273,15 @@ public class BusAttachmentTest extends TestCase {
         assertEquals(Status.OK, status);
     }
 
-    public void testRegisterSignalHandlerBeforeLocalObject() throws Exception {
+    public synchronized void testRegisterSignalHandlerBeforeLocalObject() throws Exception {
         bus = new BusAttachment(getClass().getName());
         Status status = bus.connect();
         assertEquals(Status.OK, status);
-        
+
         status = bus.registerSignalHandler("org.alljoyn.bus.EmitterInterface", "Emit",
-                                            this, getClass().getMethod("signalHandler1", String.class));
+                this, getClass().getMethod("signalHandler1", String.class));
+        assertEquals(Status.OK, status);
+        status = bus.addMatch("type='signal',interface='org.alljoyn.bus.EmitterInterface',member='Emit'");
         assertEquals(Status.OK, status);
 
         Emitter emitter = new Emitter();
@@ -223,11 +290,14 @@ public class BusAttachmentTest extends TestCase {
 
         handledSignals1 = 0;
         emitter.Emit("emit1");
-        Thread.currentThread().sleep(500);
+        this.wait(500);
         assertEquals(1, handledSignals1);
+        emitter = null;
+        status = bus.removeMatch("type='signal',interface='org.alljoyn.bus.EmitterInterface',member='Emit'");
+        assertEquals(Status.OK, status);
     }
 
-    public void testRegisterSourcedSignalHandler() throws Exception {
+    public synchronized void testRegisterSourcedSignalHandler() throws Exception {
         bus = new BusAttachment(getClass().getName());
         Status status = bus.connect();
         assertEquals(Status.OK, status);
@@ -237,23 +307,28 @@ public class BusAttachmentTest extends TestCase {
         assertEquals(Status.OK, status);
 
         status = bus.registerSignalHandler("org.alljoyn.bus.EmitterInterface", "Emit",
-                                           this, getClass().getMethod("signalHandler1", String.class),
-                                           "/emitter");
+                this, getClass().getMethod("signalHandler1", String.class),
+                "/emitter");
+        assertEquals(Status.OK, status);
+        status = bus.addMatch("type='signal',interface='org.alljoyn.bus.EmitterInterface',member='Emit'");
         assertEquals(Status.OK, status);
         handledSignals1 = 0;
         emitter.Emit("emit1");
-        Thread.currentThread().sleep(500);
+        this.wait(500);
         assertEquals(1, handledSignals1);
 
-        bus.deregisterSignalHandler(this, getClass().getMethod("signalHandler1", String.class));
+        bus.unregisterSignalHandler(this, getClass().getMethod("signalHandler1", String.class));
         status = bus.registerSignalHandler("org.alljoyn.bus.EmitterInterface", "Emit",
-                                           this, getClass().getMethod("signalHandler1", String.class),
-                                           "/doesntexist");
+                this, getClass().getMethod("signalHandler1", String.class),
+                "/doesntexist");
         assertEquals(Status.OK, status);
         handledSignals1 = 0;
         emitter.Emit("emit1");
-        Thread.currentThread().sleep(500);
+        this.wait(500);
         assertEquals(0, handledSignals1);
+        emitter = null;
+        status = bus.removeMatch("type='signal',interface='org.alljoyn.bus.EmitterInterface',member='Emit'");
+        assertEquals(Status.OK, status);
     }
 
     private void signalHandler3(String string) throws BusException {
@@ -266,9 +341,9 @@ public class BusAttachmentTest extends TestCase {
             bus = new BusAttachment(getClass().getName());
             Status status = bus.connect();
             assertEquals(Status.OK, status);
-    
-            status = bus.registerSignalHandler("org.alljoyn.bus.EmitterInterface", "Emit", 
-                                                this, getClass().getMethod("signalHandler3", String.class));
+
+            status = bus.registerSignalHandler("org.alljoyn.bus.EmitterInterface", "Emit",
+                    this, getClass().getMethod("signalHandler3", String.class));
             assertEquals(Status.OK, status);
         } catch (NoSuchMethodException ex) {
             thrown = true;
@@ -282,19 +357,17 @@ public class BusAttachmentTest extends TestCase {
         Status status = bus.connect();
         assertEquals(Status.OK, status);
 
-        DBusProxyObj control = bus.getDBusProxyObj();
-        DBusProxyObj.RequestNameResult res = control.RequestName("org.alljoyn.bus.BusAttachmentTest", 
-                                                                DBusProxyObj.REQUEST_NAME_NO_FLAGS);
-        assertEquals(DBusProxyObj.RequestNameResult.PrimaryOwner, res);
+        status = bus.requestName("org.alljoyn.bus.BusAttachmentTest", 0);
+        assertEquals(Status.OK, status);
 
-        bus.disconnect();
+        bus.release();
 
+        bus = new BusAttachment(getClass().getName());
         status = bus.connect();
         assertEquals(Status.OK, status);
 
-        res = control.RequestName("org.alljoyn.bus.BusAttachmentTest", 
-                                  DBusProxyObj.REQUEST_NAME_NO_FLAGS);
-        assertEquals(DBusProxyObj.RequestNameResult.PrimaryOwner, res);
+        status = bus.requestName("org.alljoyn.bus.BusAttachmentTest", 0);
+        assertEquals(Status.OK, status);
     }
 
     public void testRegisterSameLocalObjectTwice() throws Exception {
@@ -318,9 +391,10 @@ public class BusAttachmentTest extends TestCase {
         assertEquals("Emit", ctx.memberName);
         assertEquals("s", ctx.signature);
         assertEquals("", ctx.authMechanism);
+        stopWait();
     }
 
-    public void testSignalMessageContext() throws Exception {
+    public synchronized void testSignalMessageContext() throws Exception {
         bus = new BusAttachment(getClass().getName());
         Status status = bus.connect();
         assertEquals(Status.OK, status);
@@ -331,12 +405,17 @@ public class BusAttachmentTest extends TestCase {
 
         handledSignals4 = 0;
         status = bus.registerSignalHandler("org.alljoyn.bus.EmitterInterface", "Emit",
-                                            this, getClass().getMethod("signalHandler4", String.class));
+                this, getClass().getMethod("signalHandler4", String.class));
+        assertEquals(Status.OK, status);
+        status = bus.addMatch("type='signal',interface='org.alljoyn.bus.EmitterInterface',member='Emit'");
         assertEquals(Status.OK, status);
 
         emitter.Emit("emit4");
-        Thread.currentThread().sleep(500);
+        this.wait(500);
         assertEquals(1, handledSignals4);
+        emitter = null;
+        status = bus.removeMatch("type='signal',interface='org.alljoyn.bus.EmitterInterface',member='Emit'");
+        assertEquals(Status.OK, status);
     }
 
     public void testMethodMessageContext() throws Exception {
@@ -347,11 +426,12 @@ public class BusAttachmentTest extends TestCase {
         assertEquals(Status.OK, bus.connect());
         DBusProxyObj control = bus.getDBusProxyObj();
         assertEquals(DBusProxyObj.RequestNameResult.PrimaryOwner,
-                     control.RequestName("org.alljoyn.bus.BusAttachmentTest", 
-                                         DBusProxyObj.REQUEST_NAME_NO_FLAGS));
+                control.RequestName("org.alljoyn.bus.BusAttachmentTest",
+                        DBusProxyObj.REQUEST_NAME_NO_FLAGS));
         ProxyBusObject proxyObj = bus.getProxyBusObject("org.alljoyn.bus.BusAttachmentTest",
-                                                        "/simple", 
-                                                        new Class[] { SimpleInterface.class });
+                "/simple",
+                BusAttachment.SESSION_ID_ANY,
+                new Class[] { SimpleInterface.class });
         SimpleInterface proxy = proxyObj.getInterface(SimpleInterface.class);
         proxy.Ping("hello");
     }
@@ -363,31 +443,32 @@ public class BusAttachmentTest extends TestCase {
         Status status = bus.connect();
         assertEquals(Status.OK, status);
         status = bus.registerAuthListener("ALLJOYN_BOGUS_KEYX", new AuthListener() {
-                public boolean requested(String mechanism, int count, String userName, 
-                                         AuthRequest[] requests) {
-                    return false;
-                }
-                public void completed(String mechanism, boolean authenticated) {}
-            });
+            public boolean requested(String mechanism, String authPeer, int count, String userName,
+                    AuthRequest[] requests) {
+                return false;
+            }
+            public void completed(String mechanism, String authPeer, boolean authenticated) {}
+        });
         assertEquals(Status.BUS_INVALID_AUTH_MECHANISM, status);
     }
 
     private AuthListener authListener = new AuthListener() {
-            public boolean requested(String mechanism, int count, String userName, 
-                                     AuthRequest[] requests) {
-                pinRequested = true;
-                for (AuthRequest request : requests) {
-                    if (request instanceof PasswordRequest) {
-                        ((PasswordRequest) request).setPassword("123456".toCharArray());
-                    } else {
-                        return false;
-                    }
+        public boolean requested(String mechanism, String authPeer, int count, String userName,
+                AuthRequest[] requests) {
+            pinRequested = true;
+            for (AuthRequest request : requests) {
+                if (request instanceof PasswordRequest) {
+                    ((PasswordRequest) request).setPassword("123456".toCharArray());
+                } else if (request instanceof ExpirationRequest) {
+                } else {
+                    return false;
                 }
-                return true;
             }
+            return true;
+        }
 
-            public void completed(String mechanism, boolean authenticated) {}
-        };
+        public void completed(String mechanism, String authPeer, boolean authenticated) {}
+    };
 
     public void testRegisterAuthListenerBeforeConnect() throws Exception {
         bus = new BusAttachment(getClass().getName());
@@ -400,8 +481,8 @@ public class BusAttachmentTest extends TestCase {
         status = bus.connect();
         assertEquals(Status.OK, status);
         DBusProxyObj control = bus.getDBusProxyObj();
-        DBusProxyObj.RequestNameResult res = control.RequestName("org.alljoyn.bus.BusAttachmentTest", 
-                                                                DBusProxyObj.REQUEST_NAME_NO_FLAGS);
+        DBusProxyObj.RequestNameResult res = control.RequestName("org.alljoyn.bus.BusAttachmentTest",
+                DBusProxyObj.REQUEST_NAME_NO_FLAGS);
         assertEquals(DBusProxyObj.RequestNameResult.PrimaryOwner, res);
 
         BusAttachment otherBus = new BusAttachment(getClass().getName());
@@ -411,14 +492,16 @@ public class BusAttachmentTest extends TestCase {
         status = otherBus.connect();
         assertEquals(Status.OK, status);
         ProxyBusObject proxyObj = otherBus.getProxyBusObject("org.alljoyn.bus.BusAttachmentTest",
-                                                             "/secure", 
-                                                             new Class[] { SecureInterface.class });
+                "/secure",
+                BusAttachment.SESSION_ID_ANY,
+                new Class[] { SecureInterface.class });
         SecureInterface proxy = proxyObj.getInterface(SecureInterface.class);
         pinRequested = false;
         proxy.Ping("hello");
         assertEquals(true, pinRequested);
 
         otherBus.disconnect();
+        otherBus.release();
         otherBus = null;
     }
 
@@ -433,49 +516,50 @@ public class BusAttachmentTest extends TestCase {
         bus = new BusAttachment(getClass().getName());
         assertEquals(Status.OK, bus.connect());
         DBusProxyObj control = bus.getDBusProxyObj();
-        assertEquals(DBusProxyObj.RequestNameResult.PrimaryOwner, 
-                     control.RequestName("org.alljoyn.bus.BusAttachmentTest", 
-                                         DBusProxyObj.REQUEST_NAME_NO_FLAGS));
+        assertEquals(DBusProxyObj.RequestNameResult.PrimaryOwner,
+                control.RequestName("org.alljoyn.bus.BusAttachmentTest",
+                        DBusProxyObj.REQUEST_NAME_NO_FLAGS));
 
         AnnotationService service = new AnnotationService();
         assertEquals(Status.OK, bus.registerBusObject(service, "/annotation"));
-        
+
         ProxyBusObject proxyObj = bus.getProxyBusObject("org.alljoyn.bus.BusAttachmentTest",
-                                                        "/annotation",
-                                                        new Class[] { Introspectable.class });
+                "/annotation",
+                BusAttachment.SESSION_ID_ANY,
+                new Class[] { Introspectable.class });
 
         Introspectable introspectable = proxyObj.getInterface(Introspectable.class);
         String actual = introspectable.Introspect();
-        String expected = 
-            "<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\"\n" +
-            "\"http://standards.freedesktop.org/dbus/introspect-1.0.dtd\">\n" +
-            "<node>\n" +
-            "  <interface name=\"org.alljoyn.bus.AnnotationInterface\">\n" +
-            "    <method name=\"DeprecatedMethod\">\n" +
-            "      <arg type=\"s\" direction=\"in\"/>\n" + 
-            "      <arg type=\"s\" direction=\"out\"/>\n" + 
-            "      <annotation name=\"org.freedesktop.DBus.Deprecated\" value=\"true\"/>\n" +
-            "    </method>\n" +
-            "    <method name=\"DeprecatedNoReplyMethod\">\n" +
-            "      <arg type=\"s\" direction=\"in\"/>\n" + 
-            "      <annotation name=\"org.freedesktop.DBus.Method.NoReply\" value=\"true\"/>\n" +
-            "      <annotation name=\"org.freedesktop.DBus.Deprecated\" value=\"true\"/>\n" +
-            "    </method>\n" +
-            "    <signal name=\"DeprecatedSignal\">\n" +
-            "      <arg type=\"s\" direction=\"in\"/>\n" + 
-            "      <annotation name=\"org.freedesktop.DBus.Deprecated\" value=\"true\"/>\n" +
-            "    </signal>\n" +
-            "    <method name=\"NoReplyMethod\">\n" +
-            "      <arg type=\"s\" direction=\"in\"/>\n" + 
-            "      <annotation name=\"org.freedesktop.DBus.Method.NoReply\" value=\"true\"/>\n" +
-            "    </method>\n" +
-            "  </interface>\n" +
-            "  <interface name=\"org.freedesktop.DBus.Introspectable\">\n" +
-            "    <method name=\"Introspect\">\n" +
-            "      <arg name=\"data\" type=\"s\" direction=\"out\"/>\n" +
-            "    </method>\n" +
-            "  </interface>\n" +
-            "</node>\n";
+        String expected =
+                "<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\"\n" +
+                        "\"http://standards.freedesktop.org/dbus/introspect-1.0.dtd\">\n" +
+                        "<node>\n" +
+                        "  <interface name=\"org.alljoyn.bus.AnnotationInterface\">\n" +
+                        "    <method name=\"DeprecatedMethod\">\n" +
+                        "      <arg type=\"s\" direction=\"in\"/>\n" +
+                        "      <arg type=\"s\" direction=\"out\"/>\n" +
+                        "      <annotation name=\"org.freedesktop.DBus.Deprecated\" value=\"true\"/>\n" +
+                        "    </method>\n" +
+                        "    <method name=\"DeprecatedNoReplyMethod\">\n" +
+                        "      <arg type=\"s\" direction=\"in\"/>\n" +
+                        "      <annotation name=\"org.freedesktop.DBus.Deprecated\" value=\"true\"/>\n" +
+                        "      <annotation name=\"org.freedesktop.DBus.Method.NoReply\" value=\"true\"/>\n" +
+                        "    </method>\n" +
+                        "    <signal name=\"DeprecatedSignal\">\n" +
+                        "      <arg type=\"s\" direction=\"out\"/>\n" +
+                        "      <annotation name=\"org.freedesktop.DBus.Deprecated\" value=\"true\"/>\n" +
+                        "    </signal>\n" +
+                        "    <method name=\"NoReplyMethod\">\n" +
+                        "      <arg type=\"s\" direction=\"in\"/>\n" +
+                        "      <annotation name=\"org.freedesktop.DBus.Method.NoReply\" value=\"true\"/>\n" +
+                        "    </method>\n" +
+                        "  </interface>\n" +
+                        "  <interface name=\"org.freedesktop.DBus.Introspectable\">\n" +
+                        "    <method name=\"Introspect\">\n" +
+                        "      <arg name=\"data\" type=\"s\" direction=\"out\"/>\n" +
+                        "    </method>\n" +
+                        "  </interface>\n" +
+                        "</node>\n";
         assertEquals(expected, actual);
     }
 
@@ -483,16 +567,17 @@ public class BusAttachmentTest extends TestCase {
         bus = new BusAttachment(getClass().getName());
         assertEquals(Status.OK, bus.connect());
         DBusProxyObj control = bus.getDBusProxyObj();
-        assertEquals(DBusProxyObj.RequestNameResult.PrimaryOwner, 
-                     control.RequestName("org.alljoyn.bus.BusAttachmentTest", 
-                                         DBusProxyObj.REQUEST_NAME_NO_FLAGS));
+        assertEquals(DBusProxyObj.RequestNameResult.PrimaryOwner,
+                control.RequestName("org.alljoyn.bus.BusAttachmentTest",
+                        DBusProxyObj.REQUEST_NAME_NO_FLAGS));
 
         AnnotationService service = new AnnotationService();
         assertEquals(Status.OK, bus.registerBusObject(service, "/annotation"));
-        
+
         ProxyBusObject proxyObj = bus.getProxyBusObject("org.alljoyn.bus.BusAttachmentTest",
-                                                        "/annotation",
-                                                        new Class[] { AnnotationInterface.class });
+                "/annotation",
+                BusAttachment.SESSION_ID_ANY,
+                new Class[] { AnnotationInterface.class });
         AnnotationInterface proxy = proxyObj.getInterface(AnnotationInterface.class);
         proxy.NoReplyMethod("noreply");
         /* No assert here, the test is to make sure the above call doesn't throw an exception. */
@@ -506,11 +591,12 @@ public class BusAttachmentTest extends TestCase {
         assertEquals(Status.OK, bus.connect());
         DBusProxyObj control = bus.getDBusProxyObj();
         assertEquals(DBusProxyObj.RequestNameResult.PrimaryOwner,
-                     control.RequestName("org.alljoyn.bus.BusAttachmentTest", 
-                                         DBusProxyObj.REQUEST_NAME_NO_FLAGS));
+                control.RequestName("org.alljoyn.bus.BusAttachmentTest",
+                        DBusProxyObj.REQUEST_NAME_NO_FLAGS));
         ProxyBusObject proxyObj = bus.getProxyBusObject("org.alljoyn.bus.BusAttachmentTest",
-                                                        "/exception", 
-                                                        new Class[] { SimpleInterface.class });
+                "/exception",
+                BusAttachment.SESSION_ID_ANY,
+                new Class[] { SimpleInterface.class });
         SimpleInterface proxy = proxyObj.getInterface(SimpleInterface.class);
         try {
             proxy.Ping("hello");
@@ -521,221 +607,798 @@ public class BusAttachmentTest extends TestCase {
     private boolean found;
     private boolean lost;
 
-    public void testFindNewName() throws Exception {
-        if (!isAndroid) // Android device always fails this test
-        {
-            bus = new BusAttachment(getClass().getName());
-            assertEquals(Status.OK, bus.connect());
-            found = false;
-            lost = false;
-            assertEquals(Status.OK, bus.findName(name, new FindNameListener() {
-                public void foundName(String name, String guid, String namePrefix, String busAddress) {
-                    found = true;
-                }
-
-                public void lostAdvertisedName(String name, String guid, String namePrefix, String busAddress) {
-                    lost = true;
-                }
-            }));
-
-            daemon = new AllJoynDaemon();
-            System.setProperty("org.alljoyn.bus.address", daemon.address());
-            otherBus = new BusAttachment(getClass().getName(), BusAttachment.RemoteMessage.Receive);
-            assertEquals(Status.OK, otherBus.connect(name));
-
-            Thread.currentThread().sleep(5 * 1000);
-            assertEquals(Status.OK, bus.cancelFindName(name));
-            assertEquals(true, found);
+    public class FindNewNameBusListener extends BusListener {
+        public FindNewNameBusListener(BusAttachment bus) {
+            this.bus = bus;
         }
+
+        @Override
+        public void foundAdvertisedName(String name, short transport, String namePrefix) {
+            found = true;
+            // stopWait seems to block sometimes so enable concurrency.
+            bus.enableConcurrentCallbacks();
+            stopWait();
+        }
+
+        private BusAttachment bus;
     }
 
-    public void testLostExistingName() throws Exception {
-        if (!isAndroid) // Android device always fails this test
-        {
+    public synchronized void testFindNewName() throws Exception {
+
+
+        bus = new BusAttachment(getClass().getName());
+        BusListener testBusListener = new FindNewNameBusListener(bus);
+        bus.registerBusListener(testBusListener);
+
+        assertEquals(Status.OK, bus.connect());
+        found = false;
+        lost = false;
+        assertEquals(Status.OK, bus.findAdvertisedName(name));
+
+        otherBus = new BusAttachment(getClass().getName(), BusAttachment.RemoteMessage.Receive);
+        assertEquals(Status.OK, otherBus.connect());
+        int flag = BusAttachment.ALLJOYN_REQUESTNAME_FLAG_REPLACE_EXISTING | BusAttachment.ALLJOYN_REQUESTNAME_FLAG_DO_NOT_QUEUE;
+        assertEquals(Status.OK, otherBus.requestName(name, flag));
+        assertEquals(Status.OK, otherBus.advertiseName(name, SessionOpts.TRANSPORT_ANY));
+
+        this.wait(5 * 1000);
+        assertEquals(true, found);
+
+        assertEquals(Status.OK, bus.cancelFindAdvertisedName(name));
+    }
+
+    public class LostExistingNameBusListener extends BusListener {
+        public LostExistingNameBusListener(BusAttachment bus) {
+            this.bus = bus;
+        }
+
+        @Override
+        public void foundAdvertisedName(String name, short transport, String namePrefix) {
+            //System.out.println("Name is :  "+name);
+            found = true;
+            // stopWait seems to block sometimes, so enable concurrency.
+            bus.enableConcurrentCallbacks();
+            stopWait();
+        }
+
+        @Override
+        public void lostAdvertisedName(String name, short transport, String namePrefix) {
+            lost = true;
+            // stopWait seems to block sometimes, so enable concurrency.
+            bus.enableConcurrentCallbacks();
+            stopWait();
+        }
+
+        private BusAttachment bus;
+    }
+
+    public synchronized void testLostExistingName() throws Exception {
         // The client part
         bus = new BusAttachment(getClass().getName());
         assertEquals(Status.OK, bus.connect());
 
-        // A new daemon comes up and we have otherBus on which the service is running
-        daemon = new AllJoynDaemon();
-        System.setProperty("org.alljoyn.bus.address", daemon.address());
+        BusListener testBusListener = new LostExistingNameBusListener(bus);
+        bus.registerBusListener(testBusListener);
+
         otherBus = new BusAttachment(getClass().getName(), BusAttachment.RemoteMessage.Receive);
-        assertEquals(Status.OK, otherBus.connect(name));
-        
+        assertEquals(Status.OK, otherBus.connect());
+
+        int flag = BusAttachment.ALLJOYN_REQUESTNAME_FLAG_REPLACE_EXISTING | BusAttachment.ALLJOYN_REQUESTNAME_FLAG_DO_NOT_QUEUE;
+        assertEquals(Status.OK, otherBus.requestName(name, flag));
+        assertEquals(Status.OK, otherBus.advertiseName(name, SessionOpts.TRANSPORT_ANY));
+
         found = false;
         lost = false;
-        assertEquals(Status.OK, bus.findName(name, new FindNameListener() {
-                public void foundName(String name, String guid, String namePrefix, String busAddress) {
-                    System.out.println("Name is :  "+name);
-                    found = true;
-                }
-                public void lostAdvertisedName(String name, String guid, String namePrefix, String busAddress) {
-                    lost = true;
-                }
-            }));
-        
+
+        assertEquals(Status.OK, bus.findAdvertisedName(name));
+
         // Advertise a name and then cancel it.
-        Thread.currentThread().sleep(2 * 1000);
-        assertEquals(AllJoynProxyObj.AdvertiseNameResult.Success, otherBus.getAllJoynProxyObj().AdvertiseName("org.alljoyn.bus.BusAttachmentTest.advertise.happy"));
-        Thread.currentThread().sleep(2 * 1000);
+        this.wait(4 * 1000);
+        assertEquals(Status.OK, otherBus.advertiseName("org.alljoyn.bus.BusAttachmentTest.advertise.happy", SessionOpts.TRANSPORT_ANY));
+        this.wait(4 * 1000);
         assertEquals(true , found);
-        assertEquals(AllJoynProxyObj.CancelAdvertiseNameResult.Success,otherBus.getAllJoynProxyObj().CancelAdvertiseName("org.alljoyn.bus.BusAttachmentTest.advertise.happy"));
-        Thread.currentThread().sleep(10 * 1000);
+        assertEquals(Status.OK, otherBus.cancelAdvertiseName("org.alljoyn.bus.BusAttachmentTest.advertise.happy", SessionOpts.TRANSPORT_ANY));
+        this.wait(20 * 1000);
         assertEquals(true, lost);
-        }
     }
 
-    public void testFindExistingName() throws Exception {
-        if (!isAndroid) // Android device always fails this test
-        {
-            bus = new BusAttachment(getClass().getName());
-            assertEquals(Status.OK, bus.connect());
-
-            daemon = new AllJoynDaemon();
-            System.setProperty("org.alljoyn.bus.address", daemon.address());
-            otherBus = new BusAttachment(getClass().getName(), BusAttachment.RemoteMessage.Receive);
-            assertEquals(Status.OK, otherBus.connect(name));
-
-            found = false;
-            lost = false;
-            assertEquals(Status.OK, bus.findName(name, new FindNameListener() {
-                public void foundName(String name, String guid, String namePrefix, String busAddress) {
-                    found = true;
-                }
-                public void lostAdvertisedName(String name, String guid, String namePrefix, String busAddress) {
-                    lost = true;
-                }
-            }));
-            Thread.currentThread().sleep(2 * 1000);
-            assertEquals(Status.OK, bus.cancelFindName(name));
-            assertEquals(true, found);
+    public class FindExistingNameBusListener extends BusListener {
+        public FindExistingNameBusListener(BusAttachment bus) {
+            this.bus = bus;
         }
+
+        @Override
+        public void foundAdvertisedName(String name, short transport, String namePrefix) {
+            found = true;
+
+            // stopWait seems to block sometimes so we need to enable concurrency
+            bus.enableConcurrentCallbacks();
+
+            stopWait();
+        }
+
+        @Override
+        public void lostAdvertisedName(String name, short transport, String namePrefix) {
+            lost = true;
+        }
+
+        private BusAttachment bus;
     }
+
+    public synchronized void testFindExistingName() throws Exception {
+        bus = new BusAttachment(getClass().getName());
+
+        BusListener testBusListener = new FindExistingNameBusListener(bus);
+        bus.registerBusListener(testBusListener);
+
+        assertEquals(Status.OK, bus.connect());
+
+        otherBus = new BusAttachment(getClass().getName(), BusAttachment.RemoteMessage.Receive);
+        assertEquals(Status.OK, otherBus.connect());
+
+        int flag = BusAttachment.ALLJOYN_REQUESTNAME_FLAG_REPLACE_EXISTING | BusAttachment.ALLJOYN_REQUESTNAME_FLAG_DO_NOT_QUEUE;
+        assertEquals(Status.OK, otherBus.requestName(name, flag));
+        assertEquals(Status.OK, otherBus.advertiseName(name, SessionOpts.TRANSPORT_ANY));
+
+        found = false;
+        lost = false;
+
+        assertEquals(Status.OK, bus.findAdvertisedName(name));
+
+        this.wait(2 * 1000);
+        assertEquals(true, found);
+    }
+
 
     public void testFindNullName() throws Exception {
         bus = new BusAttachment(getClass().getName());
         assertEquals(Status.OK, bus.connect());
-        boolean thrown = false;
-        try {
-            bus.findName(null, new FindNameListener() {
-                    public void foundName(String name, String guid, String namePrefix, String busAddress) {
-                    }
-                    public void lostAdvertisedName(String name, String guid, String namePrefix, String busAddress) {
-                    }
-                });
-        } catch (IllegalArgumentException ex) {
-            thrown = true;
+        assertEquals(Status.BAD_ARG_1, bus.findAdvertisedName(null));
+    }
+
+    public class FindMultipleNamesBusListener extends BusListener {
+        public FindMultipleNamesBusListener(BusAttachment bus) {
+            this.bus = bus;
         }
-        assertTrue(thrown);
-        thrown = false;
-        try {
-            bus.cancelFindName(null);
-        } catch (IllegalArgumentException ex) {
-            thrown = true;
+
+        @Override
+        public void foundAdvertisedName(String name, short transport, String namePrefix) {
+            if (name.equals("name.A")) {
+                foundNameA = true;
+            }
+            if ( name.equals("name.B")) {
+                foundNameB = true;
+            }
+            // stopWait seems to block sometimes, so enable concurrency.
+            bus.enableConcurrentCallbacks();
+            stopWait();
         }
-        assertTrue(thrown);
-    }        
+
+        private BusAttachment bus;
+    }
+
 
     private boolean foundNameA;
     private boolean foundNameB;
 
-    public void testFindMultipleNames() throws Exception {
-        if (!isAndroid) // Android device always fails this test
-        {
-            bus = new BusAttachment(getClass().getName());
-            assertEquals(Status.OK, bus.connect());
-            foundNameA = foundNameB = false;
-            assertEquals(Status.OK, bus.findName("name.A", new FindNameListener() {
-                public void foundName(String name, String guid, String namePrefix, String busAddress) {
-                    assertEquals("name.A", name);
-                    foundNameA = true;
-                }
-                public void lostAdvertisedName(String name, String guid, String namePrefix, String busAddress) {
-                }
-            }));
-            assertEquals(Status.OK, bus.findName("name.B", new FindNameListener() {
-                public void foundName(String name, String guid, String namePrefix, String busAddress) {
-                    assertEquals("name.B", name);
-                    foundNameB = true;
-                }
-                public void lostAdvertisedName(String name, String guid, String namePrefix, String busAddress) {
-                }
-            }));
-            daemon = new AllJoynDaemon();
-            System.setProperty("org.alljoyn.bus.address", daemon.address());
-            otherBus = new BusAttachment(getClass().getName(), BusAttachment.RemoteMessage.Receive);
-            assertEquals(Status.OK, otherBus.connect());
-            assertEquals(AllJoynProxyObj.AdvertiseNameResult.Success, otherBus.getAllJoynProxyObj().AdvertiseName("name.A"));
-            assertEquals(AllJoynProxyObj.AdvertiseNameResult.Success, otherBus.getAllJoynProxyObj().AdvertiseName("name.B"));
-            Thread.currentThread().sleep(4 * 1000);
+    public synchronized void testFindMultipleNames() throws Exception {
+        bus = new BusAttachment(getClass().getName());
 
-            assertEquals(true, foundNameA);
-            assertEquals(true, foundNameB);
-        
-            assertEquals(AllJoynProxyObj.CancelAdvertiseNameResult.Success, 
-                     otherBus.getAllJoynProxyObj().CancelAdvertiseName("name.A"));
-            assertEquals(AllJoynProxyObj.CancelAdvertiseNameResult.Success, 
-                     otherBus.getAllJoynProxyObj().CancelAdvertiseName("name.B"));
+        BusListener testBusListener = new FindMultipleNamesBusListener(bus);
+        bus.registerBusListener(testBusListener);
 
-            assertEquals(Status.OK, bus.cancelFindName("name.B"));
-            foundNameA = foundNameB = false;
-            assertEquals(AllJoynProxyObj.AdvertiseNameResult.Success, otherBus.getAllJoynProxyObj().AdvertiseName("name.A"));
-            assertEquals(AllJoynProxyObj.AdvertiseNameResult.Success, otherBus.getAllJoynProxyObj().AdvertiseName("name.B"));
-            Thread.currentThread().sleep(2 * 1000);
+        assertEquals(Status.OK, bus.connect());
+        foundNameA = foundNameB = false;
 
-            assertEquals(Status.OK, bus.cancelFindName("name.A"));
-            assertEquals(AllJoynProxyObj.CancelAdvertiseNameResult.Success, 
-                     otherBus.getAllJoynProxyObj().CancelAdvertiseName("name.A"));
-            assertEquals(AllJoynProxyObj.CancelAdvertiseNameResult.Success, 
-                     otherBus.getAllJoynProxyObj().CancelAdvertiseName("name.B"));
-            assertEquals(true, foundNameA);
-            assertEquals(false, foundNameB);
+        assertEquals(Status.OK, bus.findAdvertisedName("name.A"));
+        assertEquals(Status.OK, bus.findAdvertisedName("name.B"));
+
+        otherBus = new BusAttachment(getClass().getName(), BusAttachment.RemoteMessage.Receive);
+        assertEquals(Status.OK, otherBus.connect());
+
+        assertEquals(Status.OK, otherBus.advertiseName("name.A", SessionOpts.TRANSPORT_ANY));
+        assertEquals(Status.OK, otherBus.advertiseName("name.B", SessionOpts.TRANSPORT_ANY));
+        this.wait(4 * 1000);
+        // check to see if we have found both names if not wait a little longer
+        // not thread safe, but worst case situation is it will wait the full 2
+        // seconds
+        if(!foundNameA || !foundNameB){
+            this.wait(4 * 1000);
         }
+
+
+        assertEquals(true, foundNameA);
+        assertEquals(true, foundNameB);
+
+        assertEquals(Status.OK, otherBus.cancelAdvertiseName("name.A", SessionOpts.TRANSPORT_ANY));
+        assertEquals(Status.OK, otherBus.cancelAdvertiseName("name.B", SessionOpts.TRANSPORT_ANY));
+
+        assertEquals(Status.OK, bus.cancelFindAdvertisedName("name.B"));
+        foundNameA = foundNameB = false;
+        assertEquals(Status.OK, otherBus.advertiseName("name.A", SessionOpts.TRANSPORT_ANY));
+        assertEquals(Status.OK, otherBus.advertiseName("name.B", SessionOpts.TRANSPORT_ANY));
+        //this will unlock when name.A is found
+        this.wait(2 * 1000);
+
+        assertEquals(Status.OK, bus.cancelFindAdvertisedName("name.A"));
+        assertEquals(Status.OK, otherBus.cancelAdvertiseName("name.A", SessionOpts.TRANSPORT_ANY));
+        assertEquals(Status.OK, otherBus.cancelAdvertiseName("name.B", SessionOpts.TRANSPORT_ANY));
+        assertEquals(true, foundNameA);
+        assertEquals(false, foundNameB);
     }
 
-    public void testCancelFindNameInsideListener() throws Exception {
-        if (!isAndroid) // Android device always fails this test
-        {
-            bus = new BusAttachment(getClass().getName());
-            assertEquals(Status.OK, bus.connect());
-            found = false;
-            assertEquals(Status.OK, bus.findName(name, new FindNameListener() {
-                public void foundName(String name, String guid, String namePrefix, String busAddress) {
-                    if (!found) {
-                        found = true;
-                        assertEquals(Status.OK, bus.cancelFindName(namePrefix));
-                    }
-                }
-                public void lostAdvertisedName(String name, String guid, String namePrefix, String busAddress) {
-                }
-            }));
-
-            daemon = new AllJoynDaemon();
-            System.setProperty("org.alljoyn.bus.address", daemon.address());
-            otherBus = new BusAttachment(getClass().getName(), BusAttachment.RemoteMessage.Receive);
-            assertEquals(Status.OK, otherBus.connect(name));
-
-            Thread.currentThread().sleep(1 * 1000);
-            assertEquals(true, found);
+    public class FindNamesByTransportListener extends BusListener {
+        public FindNamesByTransportListener(BusAttachment bus) {
+            this.bus = bus;
         }
+
+        @Override
+        public void foundAdvertisedName(String name, short transport, String namePrefix) {
+            if (name.equals("name.x")) {
+                foundName1 = true;
+                transport1 |= transport;
+            }
+            if ( name.equals("name.y")) {
+                foundName2 = true;
+                transport2 |= transport;
+            }
+            if ( name.equals("name.z")) {
+                foundName3 = true;
+                transport3 |= transport;
+            }
+            // stopWait seems to block sometimes, so enable concurrency.
+            bus.enableConcurrentCallbacks();
+            stopWait();
+        }
+
+        private BusAttachment bus;
+    }
+
+
+    private boolean foundName1;
+    private boolean foundName2;
+    private boolean foundName3;
+    private short transport1;
+    private short transport2;
+    private short transport3;
+    private static final short LOCAL = 0x01;
+    private static final short TCP = 0x04;
+    public synchronized void testFindNameByTransport() throws Exception {
+        foundName1 = false;
+        foundName2 = false;
+        foundName3 = false;
+        transport1 = 0;
+        transport2 = 0;
+        transport3 = 0;
+        bus = new BusAttachment(getClass().getName(), BusAttachment.RemoteMessage.Receive);
+
+        BusListener testBusListener = new FindNamesByTransportListener(bus);
+        bus.registerBusListener(testBusListener);
+
+        assertEquals(Status.OK, bus.connect());
+        found = false;
+        assertEquals(Status.OK, bus.findAdvertisedNameByTransport("name.x",TCP));
+        assertEquals(Status.OK, bus.findAdvertisedNameByTransport("name.y",LOCAL));
+        assertEquals(Status.OK, bus.findAdvertisedNameByTransport("name.z",LOCAL));
+        assertEquals(Status.OK, bus.cancelFindAdvertisedNameByTransport("name.z",LOCAL));
+
+        otherBus = new BusAttachment(getClass().getName(), BusAttachment.RemoteMessage.Receive);
+        assertEquals(Status.OK, otherBus.connect());
+
+        assertEquals(Status.OK, otherBus.advertiseName("name.x", SessionOpts.TRANSPORT_ANY));
+        assertEquals(Status.OK, otherBus.advertiseName("name.y", SessionOpts.TRANSPORT_ANY));
+        assertEquals(Status.OK, otherBus.advertiseName("name.z", SessionOpts.TRANSPORT_ANY));
+
+        this.wait(2 * 1000);
+        assertEquals(false, foundName1);
+        assertEquals(true, foundName2);
+        assertEquals(LOCAL, transport2);
+        assertEquals(false, foundName3);
+
+    }
+
+    public class CancelFindNameInsideListenerBusListener extends BusListener {
+        public CancelFindNameInsideListenerBusListener(BusAttachment bus) {
+            this.bus = bus;
+        }
+
+        @Override
+        public void foundAdvertisedName(String name, short transport, String namePrefix) {
+            if (!found) {
+                found = true;
+                // Prepare for blocking call
+                bus.enableConcurrentCallbacks();
+
+                assertEquals(Status.OK, bus.cancelFindAdvertisedName(namePrefix));
+                stopWait();
+            }
+        }
+
+        private BusAttachment bus;
+    }
+
+    public synchronized void testCancelFindNameInsideListener() throws Exception {
+        bus = new BusAttachment(getClass().getName(), BusAttachment.RemoteMessage.Receive);
+
+        BusListener testBusListener = new CancelFindNameInsideListenerBusListener(bus);
+        bus.registerBusListener(testBusListener);
+
+        assertEquals(Status.OK, bus.connect());
+        found = false;
+        assertEquals(Status.OK, bus.findAdvertisedName(name));
+
+        otherBus = new BusAttachment(getClass().getName(), BusAttachment.RemoteMessage.Receive);
+        assertEquals(Status.OK, otherBus.connect());
+
+        assertEquals(Status.OK, otherBus.advertiseName(name, SessionOpts.TRANSPORT_ANY));
+
+        this.wait(2 * 1000);
+        assertEquals(true, found);
     }
 
     public void testFindSameName() throws Exception {
         bus = new BusAttachment(getClass().getName());
         assertEquals(Status.OK, bus.connect());
-        found = false;
-        assertEquals(Status.OK, bus.findName(name, new FindNameListener() {
-                public void foundName(String name, String guid, String namePrefix, String busAddress) {
-                }
-                public void lostAdvertisedName(String name, String guid, String namePrefix, String busAddress) {
-                }
-            }));
-        assertEquals(Status.ALREADY_FINDING, bus.findName(name, new FindNameListener() {
-                public void foundName(String name, String guid, String namePrefix, String busAddress) {
-                }
-                public void lostAdvertisedName(String name, String guid, String namePrefix, String busAddress) {
-                }
-            }));
-        assertEquals(Status.OK, bus.cancelFindName(name));
+
+        assertEquals(Status.OK, bus.findAdvertisedName(name));
+        assertEquals(Status.ALLJOYN_FINDADVERTISEDNAME_REPLY_ALREADY_DISCOVERING, bus.findAdvertisedName(name));
+        assertEquals(Status.OK, bus.cancelFindAdvertisedName(name));
     }
+
+    /*
+     * this test verifies when bindSessionPort is called when the bus is not
+     * connected the BUS_NOT_CONNECTED status is returned.
+     * 
+     * Also test bindSessionPort after connecting with the bus.
+     */
+    public void testBindSessionPort() throws Exception {
+        bus = new BusAttachment(getClass().getName(), BusAttachment.RemoteMessage.Receive);
+
+        SessionOpts sessionOpts = new SessionOpts();
+        sessionOpts.traffic = SessionOpts.TRAFFIC_MESSAGES;
+        sessionOpts.isMultipoint = false;
+        sessionOpts.proximity = SessionOpts.PROXIMITY_ANY;
+        sessionOpts.transports = SessionOpts.TRANSPORT_ANY;
+
+        Mutable.ShortValue sessionPort = new Mutable.ShortValue((short) 42);
+
+        assertEquals(Status.BUS_NOT_CONNECTED, bus.bindSessionPort(sessionPort, sessionOpts, new SessionPortListener()));
+
+        assertEquals(Status.OK, bus.connect());
+
+        assertEquals(Status.OK, bus.bindSessionPort(sessionPort, sessionOpts, new SessionPortListener()));
+
+    }
+
+    /*
+     * test unBindSessionPort by binding the with the sessionPort and instantly
+     * unbinding with the session port.
+     */
+    public void testUnBindSessionPort() throws Exception {
+        bus = new BusAttachment(getClass().getName(), BusAttachment.RemoteMessage.Receive);
+
+        SessionOpts sessionOpts = new SessionOpts();
+        sessionOpts.traffic = SessionOpts.TRAFFIC_MESSAGES;
+        sessionOpts.isMultipoint = false;
+        sessionOpts.proximity = SessionOpts.PROXIMITY_ANY;
+        sessionOpts.transports = SessionOpts.TRANSPORT_ANY;
+
+        Mutable.ShortValue sessionPort = new Mutable.ShortValue((short) 42);
+
+        assertEquals(Status.BUS_NOT_CONNECTED, bus.unbindSessionPort(sessionPort.value));
+
+        assertEquals(Status.OK, bus.connect());
+
+        assertEquals(Status.OK, bus.bindSessionPort(sessionPort, sessionOpts, new SessionPortListener()));
+        assertEquals(Status.OK, bus.unbindSessionPort(sessionPort.value));
+    }
+
+    private boolean sessionAccepted;
+    private boolean sessionJoined;
+    private boolean onJoined;
+    private Status joinSessionStatus;
+    private int busSessionId;
+    private int otherBusSessionId;
+
+    public class JoinSessionSessionListener extends SessionListener{
+
+    }
+
+    public synchronized void testJoinSession() throws Exception {
+
+        found = false;
+        sessionAccepted = false;
+        sessionJoined = false;
+
+        // create new BusAttachment
+        bus = new BusAttachment(getClass().getName(), BusAttachment.RemoteMessage.Receive);
+        assertEquals(Status.OK, bus.connect());
+
+        // Set up SessionOpts
+        SessionOpts sessionOpts = new SessionOpts();
+        sessionOpts.traffic = SessionOpts.TRAFFIC_MESSAGES;
+        sessionOpts.isMultipoint = false;
+        sessionOpts.proximity = SessionOpts.PROXIMITY_ANY;
+        sessionOpts.transports = SessionOpts.TRANSPORT_ANY;
+
+        // User defined sessionPort Number
+        Mutable.ShortValue sessionPort = new Mutable.ShortValue((short) 42);
+
+        //bindSessionPort new SessionPortListener
+        assertEquals(Status.OK, bus.bindSessionPort(sessionPort, sessionOpts,
+                new SessionPortListener(){
+            @Override
+            public boolean acceptSessionJoiner(short sessionPort, String joiner, SessionOpts sessionOpts) {
+                if (sessionPort == 42) {
+                    sessionAccepted = true;
+                    // stopWait seems to block sometimes, so enable concurrency.
+                    bus.enableConcurrentCallbacks();
+                    stopWait();
+                    return true;
+                } else {
+                    sessionAccepted = false;
+                    return false;
+                }
+            }
+
+            @Override
+            public void sessionJoined(short sessionPort, int id, String joiner) {
+                if (sessionPort == 42) {
+                    busSessionId = id;
+                    sessionJoined = true;
+                } else {
+                    sessionJoined = false;
+                }
+            }
+        }));
+        // Request name from bus
+        int flag = BusAttachment.ALLJOYN_REQUESTNAME_FLAG_REPLACE_EXISTING | BusAttachment.ALLJOYN_REQUESTNAME_FLAG_DO_NOT_QUEUE;
+        assertEquals(Status.OK, bus.requestName(name, flag));
+        // Advertise same bus name
+        assertEquals(Status.OK, bus.advertiseName(name, SessionOpts.TRANSPORT_ANY));
+
+        // Create Second BusAttachment
+        otherBus = new BusAttachment(getClass().getName(), BusAttachment.RemoteMessage.Receive);
+        assertEquals(Status.OK, otherBus.connect());
+
+        // Register BusListener for the foundAdvertisedName Listener
+        otherBus.registerBusListener(new BusListener() {
+            @Override
+            public void foundAdvertisedName(String name, short transport, String namePrefix) {
+                found = true;
+                SessionOpts sessionOpts = new SessionOpts();
+                sessionOpts.traffic = SessionOpts.TRAFFIC_MESSAGES;
+                sessionOpts.isMultipoint = false;
+                sessionOpts.proximity = SessionOpts.PROXIMITY_ANY;
+                sessionOpts.transports = SessionOpts.TRANSPORT_ANY;
+
+                Mutable.IntegerValue sessionId = new Mutable.IntegerValue(0);
+                // Since we are using blocking form of joinSession, we need to enable concurrency
+                otherBus.enableConcurrentCallbacks();
+                // Join session once the AdvertisedName has been found
+                joinSessionStatus = otherBus.joinSession(name, (short)42, sessionId,
+                        sessionOpts, new JoinSessionSessionListener());
+                otherBusSessionId = sessionId.value;
+                stopWait();
+            }
+        });
+
+        // find the AdvertisedName
+        assertEquals(Status.OK, otherBus.findAdvertisedName(name));
+
+        this.wait(4 * 1000);
+
+        assertEquals(true, found);
+
+        this.wait(4 * 1000);
+        if(!sessionAccepted || !sessionJoined) {
+            this.wait(4 * 1000);
+        }
+
+        assertEquals(Status.OK, joinSessionStatus);
+        assertEquals(true, sessionAccepted);
+        assertEquals(true, sessionJoined);
+        assertEquals(busSessionId, otherBusSessionId);
+    }
+
+    public synchronized void testJoinSessionAsync() throws Exception {
+        /*
+         * Setup to create a session, advertise a name on one bus attachment and find the name
+         * on another bus attachment.
+         */
+        bus = new BusAttachment(getClass().getName(), BusAttachment.RemoteMessage.Receive);
+        assertEquals(Status.OK, bus.connect());
+        assertEquals(Status.OK, bus.bindSessionPort(new Mutable.ShortValue((short) 42), new SessionOpts(),
+                new SessionPortListener(){
+            @Override
+            public boolean acceptSessionJoiner(short sessionPort, String joiner,
+                    SessionOpts sessionOpts) {
+                assertEquals(42, sessionPort);
+                return true;
+            }
+            @Override
+            public void sessionJoined(short sessionPort, int id, String joiner) {
+                assertEquals(42, sessionPort);
+            }
+        }));
+        int flag = BusAttachment.ALLJOYN_REQUESTNAME_FLAG_REPLACE_EXISTING |
+                BusAttachment.ALLJOYN_REQUESTNAME_FLAG_DO_NOT_QUEUE;
+        assertEquals(Status.OK, bus.requestName(name, flag));
+        assertEquals(Status.OK, bus.advertiseName(name, SessionOpts.TRANSPORT_ANY));
+
+        otherBus = new BusAttachment(getClass().getName(), BusAttachment.RemoteMessage.Receive);
+        assertEquals(Status.OK, otherBus.connect());
+        otherBus.registerBusListener(new BusListener() {
+            @Override
+            public void foundAdvertisedName(String advertisedName, short transport, String namePrefix) {
+                assertEquals(name, advertisedName);
+                found = true;
+                // stopWait seems to block sometimes, so enable concurrency.
+                otherBus.enableConcurrentCallbacks();
+                stopWait();
+            }
+        });
+
+        found = false;
+        assertEquals(Status.OK, otherBus.findAdvertisedName(name));
+        this.wait(4 * 1000);
+        assertEquals(true, found);
+
+        /*
+         * The actual test begins here.
+         */
+        onJoined = false;
+        Integer context = new Integer(0xacceeded);
+        assertEquals(Status.OK, otherBus.joinSession(name, (short) 42, new SessionOpts(),
+                new SessionListener(), new OnJoinSessionListener() {
+            @Override
+            public void onJoinSession(Status status, int sessionId, SessionOpts opts, Object context) {
+                assertEquals(Status.OK, status);
+                int i = ((Integer)context).intValue();
+                assertEquals(0xacceeded, i);
+                onJoined = true;
+                // stopWait seems to block sometimes, so enable concurrency.
+                otherBus.enableConcurrentCallbacks();
+                stopWait();
+            }
+        }, context));
+        this.wait(4 * 1000);
+        assertEquals(true, onJoined);
+    }
+
+    private boolean sessionLost;
+
+    public class LeaveSessionSessionListener extends SessionListener {
+        public LeaveSessionSessionListener(BusAttachment bus) {
+            this.bus = bus;
+        }
+
+        @Override
+        public void sessionLost(int sessionId) {
+            sessionLost = true;
+        }
+
+        private BusAttachment bus;
+    }
+    //TODO figure out how to produce the sessionLost signal
+    public synchronized void testLeaveSession() throws Exception {
+        found = false;
+        sessionAccepted = false;
+        sessionJoined = false;
+        sessionLost = false;
+
+        // create new BusAttachment
+        bus = new BusAttachment(getClass().getName(), BusAttachment.RemoteMessage.Receive);
+        /*
+         * The number '1337' is just a dummy number, the BUS_NOT_CONNECTED
+         * status is expected regardless of the number.
+         */
+        assertEquals(Status.BUS_NOT_CONNECTED, bus.leaveSession(1337));
+        assertEquals(Status.OK, bus.connect());
+
+        // Set up SessionOpts
+        SessionOpts sessionOpts = new SessionOpts();
+        sessionOpts.traffic = SessionOpts.TRAFFIC_MESSAGES;
+        sessionOpts.isMultipoint = false;
+        sessionOpts.proximity = SessionOpts.PROXIMITY_ANY;
+        sessionOpts.transports = SessionOpts.TRANSPORT_ANY;
+
+        // User defined sessionPort Number
+        Mutable.ShortValue sessionPort = new Mutable.ShortValue((short) 42);
+
+        //bindSessionPort new SessionPortListener
+        assertEquals(Status.OK, bus.bindSessionPort(sessionPort, sessionOpts,
+                new SessionPortListener(){
+            @Override
+            public boolean acceptSessionJoiner(short sessionPort, String joiner, SessionOpts sessionOpts) {
+                if (sessionPort == 42) {
+                    sessionAccepted = true;
+                    return true;
+                } else {
+                    sessionAccepted = false;
+                    return false;
+                }
+            }
+
+            @Override
+            public void sessionJoined(short sessionPort, int id, String joiner) {
+                if (sessionPort == 42) {
+                    busSessionId = id;
+                    sessionJoined = true;
+                } else {
+                    sessionJoined = false;
+                }
+            }
+        }));
+        // Request name from bus
+        int flag = BusAttachment.ALLJOYN_REQUESTNAME_FLAG_REPLACE_EXISTING | BusAttachment.ALLJOYN_REQUESTNAME_FLAG_DO_NOT_QUEUE;
+        assertEquals(Status.OK, bus.requestName(name, flag));
+        // Advertise same bus name
+        assertEquals(Status.OK, bus.advertiseName(name, SessionOpts.TRANSPORT_ANY));
+
+        // Create Second BusAttachment
+        otherBus = new BusAttachment(getClass().getName(), BusAttachment.RemoteMessage.Receive);
+
+        assertEquals(Status.OK, otherBus.connect());
+
+        // Register BusListener for the foundAdvertisedName Listener
+        otherBus.registerBusListener(new BusListener() {
+            @Override
+            public void foundAdvertisedName(String name, short transport, String namePrefix) {
+                SessionOpts sessionOpts = new SessionOpts();
+                sessionOpts.traffic = SessionOpts.TRAFFIC_MESSAGES;
+                sessionOpts.isMultipoint = false;
+                sessionOpts.proximity = SessionOpts.PROXIMITY_ANY;
+                sessionOpts.transports = SessionOpts.TRANSPORT_ANY;
+
+                Mutable.IntegerValue sessionId = new Mutable.IntegerValue(0);
+
+                // Since we are using blocking form of joinSession and setLinKTimeout, we need to enable concurrency
+                otherBus.enableConcurrentCallbacks();
+
+                // Join session once the AdvertisedName has been found
+                joinSessionStatus = otherBus.joinSession(name, (short)42, sessionId,
+                        sessionOpts, new LeaveSessionSessionListener(otherBus));
+                otherBusSessionId = sessionId.value;
+
+                // Set a link timeout
+                if (joinSessionStatus == Status.OK) {
+                    Mutable.IntegerValue timeout = new Mutable.IntegerValue(60);
+                    joinSessionStatus = otherBus.setLinkTimeout(sessionId.value, timeout);
+                    if (joinSessionStatus == Status.OK) {
+                        if ((timeout.value < 60) && (timeout.value != 0)) {
+                            joinSessionStatus = Status.FAIL;
+                        }
+                    }
+                }
+                // must be last
+                found = true;
+            }
+        });
+
+        // find the AdvertisedName
+        assertEquals(Status.OK, otherBus.findAdvertisedName(name));
+
+        // Make sure name was found and session was joined
+        assertEquals(true, waitForLambda(4 * 1000, new Lambda() { 
+                @Override
+                public boolean func() { return found && sessionAccepted && sessionJoined && (joinSessionStatus == Status.OK); }
+            }));
+
+        assertEquals(busSessionId, otherBusSessionId);
+        assertEquals(Status.OK, otherBus.leaveSession(otherBusSessionId));
+        Status status = bus.leaveSession(busSessionId);
+        assertTrue((status == Status.OK) || (status == Status.ALLJOYN_LEAVESESSION_REPLY_NO_SESSION));
+
+        found = false;
+        sessionAccepted = sessionJoined = false;
+        busSessionId = otherBusSessionId = 0;
+
+        otherBus.cancelFindAdvertisedName(name);
+        otherBus.findAdvertisedName(name);
+
+        // Wait for found name and session joined
+        assertEquals(true, waitForLambda(4 * 1000, new Lambda() {
+                @Override
+                public boolean func() { return found && sessionAccepted && sessionJoined; }
+            }));
+        
+        assertEquals(Status.OK, joinSessionStatus);
+        assertEquals(true, sessionAccepted);
+        assertEquals(true, sessionJoined);
+        assertEquals(busSessionId, otherBusSessionId);
+        
+        assertEquals(Status.OK, bus.leaveSession(busSessionId));
+        status = otherBus.leaveSession(otherBusSessionId);
+        assertTrue((status == Status.OK) || (status == Status.ALLJOYN_LEAVESESSION_REPLY_NO_SESSION));
+
+        // Wait for session lost
+        assertEquals(true, waitForLambda(4 * 1000, new Lambda() {
+                public boolean func() { return sessionLost; }
+            }));
+    }
+
+    /* ALLJOYN-958 */
+    public synchronized void testUnregisterBusListener() throws Exception {
+        boolean thrown = false;
+        bus = new BusAttachment(getClass().getName());
+
+        BusListener testBusListener = new FindNewNameBusListener(bus);
+        bus.registerBusListener(testBusListener);
+
+        assertEquals(Status.OK, bus.connect());
+
+        /* This is the actual test- unregister the bus listener */
+        /* The Exception catch will only catch java exceptions and will not catch jni crashes. So, if jni crashes, the whole junit will stop. */
+        try {
+            bus.unregisterBusListener(testBusListener);
+            /* This wait is to ensure that the unregister operation has completed successfully. There are no jni crashes like the one found in ALLJOYN-958 */
+            this.wait(1 * 1000);
+        } catch (Exception ex) {
+            thrown = true;
+        } finally {
+            assertTrue(!thrown);
+        }
+
+    }
+
+    public class RegisteredUnregisteredBusListener extends BusListener {
+        public RegisteredUnregisteredBusListener(BusAttachment bus) {
+            this.bus = bus;
+            this.registered = false;
+            this.unregistered = false;
+        }
+
+        @Override
+        public void listenerRegistered(BusAttachment bus) {
+            assertEquals(this.bus, bus);
+            registered = true;
+        }
+
+        @Override
+        public void listenerUnregistered() {
+            unregistered = true;
+        }
+
+        public boolean registered;
+        public boolean unregistered;
+
+        private BusAttachment bus;
+    }
+
+    public void testRegisteredUnregisteredBusListener() throws Exception {
+        bus = new BusAttachment(getClass().getName());
+        assertEquals(Status.OK, bus.connect());
+
+        RegisteredUnregisteredBusListener testBusListener = new RegisteredUnregisteredBusListener(bus);
+        bus.registerBusListener(testBusListener);
+        assertTrue(testBusListener.registered);
+        bus.unregisterBusListener(testBusListener);
+        assertTrue(testBusListener.unregistered);
+    }
+
+    public void testIsConnected() throws Exception {
+        bus = new BusAttachment(getClass().getName());
+        assertFalse(bus.isConnected());
+        assertEquals(Status.OK, bus.connect());
+        assertTrue(bus.isConnected());
+    }
+
+    /*
+     *  TODO
+     *  Verify that all of the BusAttachment methods are tested
+     *  addMatch, removeMatch
+     *  findAdvertiseName, and setDaemonDebug.
+     */
+    /*
+     * Note: The following BusAttachement methods are tested through indirect
+     * testing (i.e. there is not a test named for the method but the methods
+     * are still being tested)
+     * advertisedName - is being tested by testFindNewName, testLostExistingName,
+     *                  testFindExistingName, testFindMultipleNames
+     * requestName - is being tested by testFindNewName, testLostExistingName,
+     *               testFindExistingName, testFindMultipleNames
+     * cancelAdvertiseName -  is being tested by the testFindMultipleNames
+     * releaseName - is being tested in the tearDown of every test
+     */
 }
