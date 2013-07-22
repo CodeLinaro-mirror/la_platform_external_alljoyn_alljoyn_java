@@ -836,7 +836,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm,
     if (jvm->GetEnv((void**)&env, JNI_VERSION_1_2)) {
         return JNI_ERR;
     } else {
-#if defined(QCC_OS_ANDROID)
+#if 0
         proxJVM = jvm;
         psenv = env;
 #endif
@@ -955,7 +955,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm,
         }
         CLS_SessionOpts = (jclass)env->NewGlobalRef(clazz);
 
-#if defined (QCC_OS_ANDROID)
+#if 0
 
         clazz = env->FindClass("org/alljoyn/bus/ScanResultMessage");
         if (!clazz) {
